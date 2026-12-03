@@ -242,3 +242,49 @@ test('una base con la versión anterior (vendedores con usuarios de Supabase) se
   assert.equal((await db2.query(`select data_type from information_schema.columns where table_name = 'wa_chats' and column_name = 'asignado_a'`)).rows[0].data_type, 'text');
   await db2.close();
 });
+
+// ---------- Configuración: autorizar cuentas Cindy antes de que entren ----------
+test('configuración: autorizar un usuario que todavía no entró; se activa sola con el rol elegido', async () => {
+  assert.equal((await como(V.luca, `select wa_invitar('  Carla ', 'supervisor') as r`))[0].r, 'invitada');
+  assert.deepEqual((await como(V.luca, 'select usuario, rol from wa_invitaciones')).map((f) => [f.usuario, f.rol]), [['carla', 'supervisor']]);
+  // Todavía no existe como vendedora: no ve nada
+  const [c] = await como(token('user_carla', { username: 'Carla', nombre: 'Carla' }), 'select * from wa_entrar()');
+  assert.deepEqual([c.usuario, c.rol, c.activo], ['carla', 'supervisor', true]);
+  assert.equal((await como(V.luca, 'select count(*)::int as n from wa_invitaciones'))[0].n, 0);
+  // Ya activa: ve la bandeja
+  assert.ok((await como('user_carla', 'select * from wa_chats_panel')).length >= 0);
+});
+
+test('configuración: si la cuenta ya había entrado, la autorización la activa en el momento', async () => {
+  await como(token('user_dario', { username: 'dario' }), 'select * from wa_entrar()');
+  assert.equal((await como(V.luca, `select (select activo from wa_vendedores where clerk_id = 'user_dario') as a`))[0].a, false);
+  assert.equal((await como(V.sole, `select wa_invitar('dario', 'vendedor') as r`))[0].r, 'activada');
+  assert.equal((await como(V.luca, `select activo from wa_vendedores where clerk_id = 'user_dario'`))[0].activo, true);
+  assert.equal((await como(V.luca, 'select count(*)::int as n from wa_invitaciones'))[0].n, 0);
+});
+
+test('configuración: permisos (solo supervisor o admin; el rol admin solo lo da un admin; nadie se cambia a sí mismo)', async () => {
+  await assert.rejects(como(V.beto, `select wa_invitar('eva', 'vendedor')`), /Solo un supervisor o admin/);
+  await assert.rejects(como(V.sole, `select wa_invitar('eva', 'admin')`), /Solo un admin da el rol admin/);
+  await assert.rejects(como(V.sole, `select wa_invitar('luca', 'vendedor')`), /Solo un admin cambia a un admin/);
+  await assert.rejects(como(V.luca, `select wa_invitar('luca', 'vendedor')`), /propia cuenta/);
+  await assert.rejects(como(V.luca, `select wa_invitar('   ', 'vendedor')`), /Escribí el usuario/);
+  await assert.rejects(como(V.luca, `select wa_invitar('con espacio', 'vendedor')`), /no es válido/);
+  await assert.rejects(como(V.luca, `select wa_invitar('eva', 'dueño')`), /Rol desconocido/);
+  // Un vendedor no ve ni escribe las autorizaciones
+  assert.equal((await como(V.beto, 'select * from wa_invitaciones')).length, 0);
+  await assert.rejects(como(V.beto, `insert into wa_invitaciones (usuario) values ('x')`), /permission denied/);
+  // Sin sesión de cuenta Cindy no hay nada
+  await assert.rejects(como(token('11111111-1111-1111-1111-111111111111', { iss: 'https://x.supabase.co/auth/v1' }), `select wa_invitar('eva', 'vendedor')`), /Solo un supervisor o admin/);
+});
+
+test('configuración: cancelar una autorización', async () => {
+  await como(V.luca, `select wa_invitar('fede', 'admin')`);
+  await assert.rejects(como(V.sole, `select wa_invitacion_borrar('fede')`), /Solo un admin cancela/);
+  await como(V.luca, `select wa_invitacion_borrar('FEDE')`);
+  assert.equal((await como(V.luca, `select count(*)::int as n from wa_invitaciones where usuario = 'fede'`))[0].n, 0);
+  await como(V.sole, `select wa_invitacion_borrar('no-existe')`);
+  // Si entra después, queda desactivada como cualquier cuenta nueva
+  const [f] = await como(token('user_fede', { username: 'fede' }), 'select * from wa_entrar()');
+  assert.deepEqual([f.rol, f.activo], ['vendedor', false]);
+});

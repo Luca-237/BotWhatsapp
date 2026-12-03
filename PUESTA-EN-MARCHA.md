@@ -167,3 +167,25 @@ El vendedor puede mandar archivos con el clip, arrastrándolos a la charla o peg
 | Audio | AAC, MP3, M4A, AMR, OGG | 16 MB | audio (sin pie) |
 
 Las mismas reglas que para escribir: la charla tiene que ser tuya (o ser supervisor) y estar dentro de las 24 h. La función `panel` sube el archivo a Meta (`/{numero}/media`) y manda el mensaje con ese id; queda guardado en `wa_mensajes` con `media_id` y `media_tipo`, así se puede volver a abrir desde la bandeja (Meta lo guarda unos 30 días).
+
+
+### Configuración: dar acceso a otras cuentas Cindy (03/12/2026)
+
+El botón **Configuración** (arriba, solo para supervisores y admins; muestra un número si hay cuentas sin acceso) abre la pantalla donde se maneja quién usa la bandeja:
+
+- **Dar acceso a una cuenta Cindy:** se escribe el usuario con el que entra a los programas de Cindy (el mismo de Rótulos o RRHH) y el rol. Si todavía no entró a la bandeja, queda **autorizada** y se activa sola, con ese rol, la primera vez que entre. Si ya había entrado, se activa en el momento.
+- **Sin acceso:** cuentas que entraron pero todavía no pueden usar la bandeja. Se elige el rol y se toca **Activar**. Un supervisor ve el aviso en vivo cuando alguien nuevo pide acceso.
+- **Equipo:** quienes tienen acceso; se cambia el rol o se les quita el acceso con el interruptor (sus charlas vuelven a la cola).
+- Reglas de siempre: solo un admin da o quita el rol admin y nadie cambia su propia cuenta.
+
+**Para activarlo en Supabase** (una vez): SQL Editor, correr `supabase/migrations/20261203200000_configuracion_equipo.sql` (se puede volver a correr; va después de la migración del 03/12), y subir `panel/` actualizado a Ferozo (Desplegar). No hay funciones que redesplegar. Ojo: la autorización es por el **usuario** de la cuenta Cindy, así que hay que escribirlo tal como figura en Clerk.
+
+
+### Tiempo real: que los mensajes aparezcan sin recargar (03/12/2026)
+
+- **Causa:** la librería de Supabase (2.49.4) une el canal de tiempo real con la clave pública y recién después cambia al token de la cuenta Cindy. Con esa unión inicial la base no manda ningún evento (las tablas solo las ven las cuentas activas), y la pantalla quedaba quieta hasta recargar. Ahora el token se carga **antes** de unirse (`sb.realtime.setAuth()`).
+- **Reconexión:** si el canal se cae o el token vence (el de Clerk dura 1 minuto), se vuelve a unir solo, con espera creciente (1, 2, 4, 8 y 15 s), y al volver se trae todo lo que se perdió.
+- **Indicador "En vivo"** arriba: verde = conectado; amarillo = reconectando (la pantalla se sigue actualizando sola cada 15 s). Al volver a la pestaña o a tener internet también se pone al día.
+- **Mensajes enviados:** al confirmarse el envío quedan como enviados al instante, sin esperar al WebSocket (si llega después, se reemplaza por el real).
+- Si aun así el indicador queda amarillo: Supabase, Database, Replication (o Publications), verificar que `wa_chats`, `wa_mensajes`, `wa_estados` y `wa_vendedores` estén en `supabase_realtime`.
+- Solo cambió `panel/`: se publica subiendo a GitHub y tocando Desplegar en Ferozo.

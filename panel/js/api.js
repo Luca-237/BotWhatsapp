@@ -65,6 +65,12 @@
       const filas = chequear(await sb.from("wa_vendedores").select("clerk_id, nombre, usuario, rol, activo, ultimo_ingreso").order("nombre"));
       return filas.map((v) => ({ id: v.clerk_id, nombre: v.nombre || v.usuario, usuario: v.usuario, rol: v.rol, activo: v.activo, ultimo_ingreso: v.ultimo_ingreso }));
     },
+    // Cuentas Cindy autorizadas que todavía no entraron (solo supervisores y admins las ven)
+    async invitaciones() {
+      return chequear(await sb.from("wa_invitaciones").select("usuario, rol, creado_en").order("creado_en", { ascending: false }));
+    },
+    async invitar(usuario, rol) { return chequear(await sb.rpc("wa_invitar", { p_usuario: usuario, p_rol: rol })); },
+    async invitacionBorrar(usuario) { return chequear(await sb.rpc("wa_invitacion_borrar", { p_usuario: usuario })); },
     async equipoCambiar(id, rol, activo) { return chequear(await sb.rpc("wa_equipo_cambiar", { p_clerk_id: id, p_rol: rol, p_activo: activo })); },
     async tomar(t) { return chequear(await sb.rpc("wa_tomar", { p_telefono: t })); },
     async soltar(t) { return chequear(await sb.rpc("wa_soltar", { p_telefono: t })); },
@@ -108,14 +114,43 @@
       if (!r.ok) { let m = "No se pudo abrir el archivo"; try { m = (await r.json()).error || m; } catch (e) {} throw new Error(m); }
       return URL.createObjectURL(await r.blob());
     },
-    // Tiempo real: avisa cambios de charlas, mensajes nuevos y estados de entrega. Devuelve una función para dejar de escuchar.
-    escuchar({ chat, mensaje, entrega, estado }) {
-      const canal = sb.channel("bandeja")
-        .on("postgres_changes", { event: "INSERT", schema: "public", table: "wa_estados" }, (p) => entrega && entrega(p.new))
-        .on("postgres_changes", { event: "*", schema: "public", table: "wa_chats" }, (p) => chat && chat(p.new && p.new.telefono ? p.new : p.old))
-        .on("postgres_changes", { event: "INSERT", schema: "public", table: "wa_mensajes" }, (p) => mensaje && mensaje(p.new))
-        .subscribe((s) => estado && estado(s));
-      return () => sb.removeChannel(canal);
+    // Tiempo real (WebSocket): avisa cambios de charlas, mensajes nuevos, estados de entrega y cambios del equipo.
+    // Importante: la librería une el canal con la clave pública y recién después cambia al token de la cuenta Cindy;
+    // con esa unión inicial la base no manda ningún evento (las tablas solo las ven las cuentas activas). Por eso el token
+    // se carga ANTES de unirse. Si el canal se cae o el token vence, se vuelve a unir solo con un token nuevo.
+    // Devuelve una función para dejar de escuchar.
+    escuchar({ chat, mensaje, entrega, vendedor, estado }) {
+      let canal = null, parado = false, intentos = 0, timer = null;
+      const avisar = (s) => { try { estado && estado(s); } catch (e) {} };
+      async function conectar() {
+        if (parado) return;
+        try { await sb.realtime.setAuth(); } catch (e) { /* token vencido: se reintenta abajo */ }
+        if (parado) return;
+        const viejo = canal; canal = null;
+        if (viejo) { try { await sb.removeChannel(viejo); } catch (e) {} }
+        if (parado) return;
+        const mio = sb.channel("bandeja-" + Date.now().toString(36))
+          .on("postgres_changes", { event: "INSERT", schema: "public", table: "wa_estados" }, (p) => entrega && entrega(p.new))
+          .on("postgres_changes", { event: "*", schema: "public", table: "wa_chats" }, (p) => chat && chat(p.new && p.new.telefono ? p.new : p.old))
+          .on("postgres_changes", { event: "INSERT", schema: "public", table: "wa_mensajes" }, (p) => mensaje && mensaje(p.new))
+          .on("postgres_changes", { event: "*", schema: "public", table: "wa_vendedores" }, (p) => {
+            const v = p.new && p.new.clerk_id ? p.new : p.old;
+            if (vendedor && v && v.clerk_id) vendedor({ id: v.clerk_id, nombre: v.nombre || v.usuario, usuario: v.usuario, rol: v.rol, activo: v.activo, ultimo_ingreso: v.ultimo_ingreso }, p.eventType);
+          });
+        canal = mio;
+        mio.subscribe((s) => {
+          if (canal !== mio) return;                       // un canal viejo que se está cerrando
+          if (s === "SUBSCRIBED") { intentos = 0; avisar("SUBSCRIBED"); return; }
+          if (s === "CHANNEL_ERROR" || s === "TIMED_OUT" || s === "CLOSED") { avisar(s); reintentar(); }
+        });
+      }
+      function reintentar() {
+        if (parado) return;
+        clearTimeout(timer);
+        timer = setTimeout(conectar, Math.min(15000, 1000 * Math.pow(2, intentos++)));
+      }
+      conectar();
+      return () => { parado = true; clearTimeout(timer); const c = canal; canal = null; if (c) sb.removeChannel(c); };
     },
   };
   window.API = API;

@@ -411,6 +411,11 @@
       const r = await API.enviarArchivo(tel, file, texto);
       // La imagen se sigue viendo sin volver a bajarla de Meta
       if (url && r && r.media_id) S.archivos.set(String(r.media_id), url);
+      if (temporal._enviando && (S.mensajes.get(tel) || []).includes(temporal)) {
+        temporal._enviando = false;
+        if (r && r.wamid) temporal.wamid = r.wamid;
+        if (r && r.media_id) temporal.media_id = String(r.media_id);
+      }
       if (S.sel === tel) pintarMensajes(false);
     } catch (err) {
       toast(err.message, true);
@@ -435,8 +440,14 @@
     const lista = S.mensajes.get(tel) || []; lista.push(temporal); S.mensajes.set(tel, lista);
     ta.value = ""; ta.style.height = "auto";
     pintarMensajes(true);
-    try { await API.enviar(tel, texto); }
-    catch (err) {
+    try {
+      const r = await API.enviar(tel, texto);
+      // Confirmado: queda como enviado ya mismo (si el WebSocket llega después, lo reemplaza por el real)
+      if (temporal._enviando && (S.mensajes.get(tel) || []).includes(temporal)) {
+        temporal._enviando = false; if (r && r.wamid) temporal.wamid = r.wamid;
+        if (S.sel === tel) pintarMensajes(false);
+      }
+    } catch (err) {
       toast(err.message, true);
       S.mensajes.set(tel, (S.mensajes.get(tel) || []).filter((m) => m !== temporal));
       ta.value = texto; pintarMensajes(true);
@@ -444,11 +455,8 @@
   });
 
   // ---------- Tiempo real ----------
-  async function refrescarChat(tel) {
-    let fila = null;
-    try { fila = await API.chat(tel); } catch (e) { return; }
-    const antes = S.chats.get(tel);
-    if (!fila) { S.chats.delete(tel); pintarLista(); return; }
+  // Guarda la fila de una charla y, si recién entró a la cola, avisa con sonido
+  function aplicarChat(tel, fila) {
     S.chats.set(tel, fila);
     const entra = P.enCola(fila) && !S.enCola.has(tel);
     if (P.enCola(fila)) S.enCola.add(tel); else S.enCola.delete(tel);
@@ -458,9 +466,58 @@
       Alertas.sonar(urgente);
       Alertas.notificar("Nueva charla en espera", nombreChat(fila) + ((fila.datos || {}).empresa ? " · " + fila.datos.empresa : ""));
     }
+  }
+  async function refrescarChat(tel) {
+    let fila = null;
+    try { fila = await API.chat(tel); } catch (e) { return; }
+    if (!fila) { S.chats.delete(tel); S.enCola.delete(tel); pintarLista(); return; }
+    aplicarChat(tel, fila);
     pintarLista();
     if (S.sel === tel) { pintarCabecera(); pintarFicha(); pintarMensajes(false); }
   }
+
+  // ---------- Conexión en vivo ----------
+  // El WebSocket avisa al instante. Si se corta (o durmió la PC), al volver se trae todo lo que se perdió, y un
+  // chequeo liviano cada 15 s (cada 60 s si está en vivo) asegura que la pantalla nunca quede desactualizada.
+  let enVivo = false, huboCaida = false, resincronizando = false, latidos = 0;
+  function pintarVivo() {
+    const e = $("estado-vivo");
+    e.dataset.estado = enVivo ? "ok" : "caida";
+    e.querySelector(".t").textContent = enVivo ? "En vivo" : "Reconectando…";
+    e.title = enVivo ? "Conectado: los mensajes llegan al instante" : "Sin conexión en vivo: se actualiza solo cada pocos segundos y vuelve a conectar";
+  }
+  function alEstadoVivo(s) {
+    const antes = enVivo;
+    enVivo = s === "SUBSCRIBED";
+    if (!enVivo) huboCaida = true;
+    pintarVivo();
+    if (enVivo && !antes && huboCaida) resincronizar();
+  }
+  async function resincronizar() {
+    if (resincronizando || !S.yo || !S.cargado) return;
+    resincronizando = true;
+    try {
+      const filas = await API.chats();
+      filas.forEach((c) => aplicarChat(c.telefono, c));
+      pintarLista();
+      const tel = S.sel;
+      if (tel) {
+        const fila = S.chats.get(tel);
+        const ms = await API.mensajes(tel);
+        if (S.sel === tel) {
+          const pendientes = (S.mensajes.get(tel) || []).filter((m) => m._enviando);
+          S.mensajes.set(tel, ms.concat(pendientes));
+          try { (await API.estados(ms.filter((m) => m.direccion === "saliente").map((m) => m.wamid))).forEach(registrarEntrega); } catch (e) {}
+          if (fila) { pintarCabecera(); pintarFicha(); }
+          pintarMensajes(false);
+        }
+      }
+    } catch (e) { /* sin conexión: reintenta en el próximo chequeo */ }
+    resincronizando = false;
+  }
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) resincronizar(); });
+  window.addEventListener("online", () => resincronizar());
+  window.addEventListener("focus", () => resincronizar());
 
   function alMensaje(m) {
     if (!m || !m.telefono) return;
@@ -469,7 +526,8 @@
       // reemplaza el mensaje temporal que mandó este vendedor
       const i = lista.findIndex((x) => x._enviando && x.texto === m.texto && m.direccion === "saliente");
       if (i >= 0) lista.splice(i, 1);
-      if (!lista.some((x) => x.wamid === m.wamid)) lista.push(m);
+      const k = lista.findIndex((x) => x.wamid === m.wamid);
+      if (k >= 0) lista[k] = m; else lista.push(m);     // el que ya estaba (enviado desde acá) se cambia por el real
     }
     if (S.sel === m.telefono) pintarMensajes(false);
     else if (m.direccion === "entrante") {
@@ -479,48 +537,143 @@
     refrescarChat(m.telefono);
   }
 
-  // ---------- Equipo (supervisores y admins) ----------
+  // ---------- Configuración (supervisores y admins): quién usa la bandeja ----------
   const ROLES = [["vendedor", "Vendedor"], ["supervisor", "Supervisor"], ["admin", "Admin"]];
-  async function abrirEquipo() {
-    const dlg = $("dlg-equipo");
-    $("equipo-cerrar").innerHTML = I("x");
-    $("equipo-lista").innerHTML = '<p class="vacio">Cargando…</p>';
-    if (!dlg.open) dlg.showModal();
-    try {
-      const lista = await API.vendedores();
-      lista.forEach((v) => S.vendedores.set(v.id, v));
-      lista.sort((a, b) => (a.activo === b.activo ? 0 : a.activo ? 1 : -1) || String(a.nombre).localeCompare(String(b.nombre)));
-      $("equipo-lista").innerHTML = lista.map((v) => {
-        const yo = v.id === S.yo.id;
-        const soloAdmin = S.yo.rol !== "admin";
-        const bloq = yo || (soloAdmin && v.rol === "admin");
-        const opciones = ROLES.filter(([r]) => !(soloAdmin && r === "admin") || v.rol === "admin")
-          .map(([r, t]) => `<option value="${r}"${v.rol === r ? " selected" : ""}>${t}</option>`).join("");
-        const ingreso = v.ultimo_ingreso ? "último ingreso " + new Date(v.ultimo_ingreso).toLocaleDateString("es-AR") : "";
-        return `<div class="persona" data-id="${esc(v.id)}">
-          <span class="avatar" style="background:${colorDe(v.id)}">${esc(iniciales(v.nombre, v.id))}</span>
-          <span style="min-width:0"><span class="n">${esc(v.nombre || v.usuario)}${yo ? " (vos)" : ""}</span><span class="u">${esc(v.usuario || "")}${ingreso ? " · " + esc(ingreso) : ""}${v.activo ? "" : " · esperando que la activen"}</span></span>
-          <select data-rol aria-label="Rol"${bloq ? " disabled" : ""}>${opciones}</select>
-          <button type="button" class="interruptor" role="switch" aria-checked="${v.activo}" aria-label="Activa" title="${v.activo ? "Activa: puede usar la bandeja" : "Desactivada"}" data-activo${bloq ? " disabled" : ""}></button>
-        </div>`;
-      }).join("") || '<p class="vacio">Todavía no entró nadie con su cuenta Cindy.</p>';
-    } catch (e) { $("equipo-lista").innerHTML = `<p class="mensaje-error">${esc(e.message)}</p>`; }
+  const rolTexto = (r) => (ROLES.find(([k]) => k === r) || [r, r])[1];
+  const soloAdmin = () => S.yo && S.yo.rol !== "admin";
+  function opcionesRol(actual) {
+    return ROLES.filter(([r]) => !(soloAdmin() && r === "admin") || actual === "admin")
+      .map(([r, t]) => `<option value="${r}"${actual === r ? " selected" : ""}>${t}</option>`).join("");
   }
-  $("btn-equipo").addEventListener("click", abrirEquipo);
-  $("equipo-cerrar").addEventListener("click", () => $("dlg-equipo").close());
-  $("equipo-lista").addEventListener("change", (e) => { if (e.target.matches("[data-rol]")) guardarPersona(e.target.closest(".persona")); });
-  $("equipo-lista").addEventListener("click", (e) => {
-    const b = e.target.closest("[data-activo]"); if (!b || b.disabled) return;
-    b.setAttribute("aria-checked", String(b.getAttribute("aria-checked") !== "true"));
-    guardarPersona(b.closest(".persona"));
+  // Insignia con la cantidad de cuentas que esperan acceso
+  function pintarInsignia() {
+    const b = $("btn-config");
+    const n = [...S.vendedores.values()].filter((v) => !v.activo).length;
+    b.innerHTML = I("ajustes") + '<span class="txt">Configuración</span>' + (n ? `<span class="insignia" title="${n} cuenta${n === 1 ? "" : "s"} sin acceso">${n}</span>` : "");
+    b.setAttribute("aria-label", "Configuración" + (n ? `, ${n} cuenta${n === 1 ? "" : "s"} sin acceso` : ""));
+  }
+  let avisoTimer = null;
+  function avisoConfig(texto, error) {
+    const a = $("config-aviso");
+    a.textContent = texto || ""; a.className = "config-aviso" + (error ? " error" : texto ? " ok" : "");
+    clearTimeout(avisoTimer);
+    if (texto && !error) avisoTimer = setTimeout(() => { a.textContent = ""; a.className = "config-aviso"; }, 6000);
+  }
+  function personaHtml(v, sinAcceso) {
+    const yo = v.id === S.yo.id;
+    const bloq = yo || (soloAdmin() && v.rol === "admin");
+    const ingreso = v.ultimo_ingreso ? "último ingreso " + new Date(v.ultimo_ingreso).toLocaleDateString("es-AR") : "";
+    const sub = [v.usuario, ingreso].filter(Boolean).join(" · ");
+    const control = sinAcceso
+      ? `<button type="button" class="btn-sec primario" data-activar${bloq ? " disabled" : ""}>Activar</button>`
+      : `<button type="button" class="interruptor" role="switch" aria-checked="true" aria-label="Activa" title="Activa: puede usar la bandeja. Tocá para quitarle el acceso." data-activo${bloq ? " disabled" : ""}></button>`;
+    return `<div class="persona" data-id="${esc(v.id)}" data-sin="${sinAcceso ? 1 : 0}">
+      <span class="avatar" style="background:${colorDe(v.id)}">${esc(iniciales(v.nombre, v.id))}</span>
+      <span style="min-width:0"><span class="n">${esc(v.nombre || v.usuario)}${yo ? " (vos)" : ""}</span><span class="u">${esc(sub)}</span></span>
+      <select data-rol aria-label="Rol de ${esc(v.nombre || v.usuario)}"${bloq ? " disabled" : ""}>${opcionesRol(v.rol)}</select>
+      ${control}
+    </div>`;
+  }
+  function pintarConfig(lista, inv) {
+    const ord = (a, b) => String(a.nombre).localeCompare(String(b.nombre));
+    const sin = lista.filter((v) => !v.activo).sort((a, b) => String(b.ultimo_ingreso || "").localeCompare(String(a.ultimo_ingreso || "")));
+    const eq = lista.filter((v) => v.activo).sort(ord);
+    $("config-sin-sec").hidden = !sin.length;
+    $("config-sin-n").textContent = sin.length ? "(" + sin.length + ")" : "";
+    $("config-sin").innerHTML = sin.map((v) => personaHtml(v, true)).join("");
+    $("config-eq-n").textContent = eq.length ? "(" + eq.length + ")" : "";
+    $("config-equipo").innerHTML = eq.map((v) => personaHtml(v, false)).join("") || '<p class="vacio">Todavía no hay nadie con acceso.</p>';
+    $("config-invitadas").innerHTML = inv.length
+      ? '<p class="config-sub">Autorizadas, todavía no entraron</p>' + inv.map((i) => {
+        const bloq = soloAdmin() && i.rol === "admin";
+        return `<div class="persona invitada" data-usuario="${esc(i.usuario)}">
+          <span class="avatar inv">${I("usuarioMas")}</span>
+          <span style="min-width:0"><span class="n">${esc(i.usuario)}</span><span class="u">${esc(rolTexto(i.rol))} · se activa sola cuando entre</span></span>
+          <span></span>
+          <button type="button" class="btn-icono plano" data-borrar-inv aria-label="Cancelar la autorización de ${esc(i.usuario)}" title="Cancelar"${bloq ? " disabled" : ""}>${I("x")}</button>
+        </div>`;
+      }).join("")
+      : "";
+  }
+  async function cargarConfig() {
+    try {
+      const [lista, inv] = await Promise.all([API.vendedores(), API.invitaciones()]);
+      S.vendedores.clear(); lista.forEach((v) => S.vendedores.set(v.id, v));
+      pintarConfig(lista, inv);
+      pintarInsignia();
+    } catch (e) { avisoConfig(e.message, true); }
+  }
+  function abrirConfig() {
+    const dlg = $("dlg-config");
+    $("config-cerrar").innerHTML = I("x");
+    $("config-dar").innerHTML = I("usuarioMas") + "Dar acceso";
+    $("config-rol").innerHTML = opcionesRol("vendedor");
+    avisoConfig("");
+    $("config-equipo").innerHTML = '<p class="vacio">Cargando…</p>';
+    if (!dlg.open) dlg.showModal();
+    cargarConfig();
+  }
+  $("btn-config").addEventListener("click", abrirConfig);
+  $("config-cerrar").addEventListener("click", () => $("dlg-config").close());
+
+  // Autorizar o activar por usuario
+  $("config-invitar").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const u = $("config-usuario").value.trim().toLowerCase();
+    if (!u) { avisoConfig("Escribí el usuario de la cuenta Cindy.", true); $("config-usuario").focus(); return; }
+    const b = $("config-dar"); b.disabled = true;
+    try {
+      const r = await API.invitar(u, $("config-rol").value);
+      avisoConfig(r === "activada" ? `${u} ya había entrado: quedó activa.` : `${u} quedó autorizada: se activa sola la primera vez que entre.`);
+      $("config-usuario").value = "";
+    } catch (err) { avisoConfig(err.message, true); }
+    b.disabled = false;
+    await cargarConfig();
   });
-  async function guardarPersona(fila) {
+  $("config-invitadas").addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-borrar-inv]"); if (!b || b.disabled) return;
+    const u = b.closest(".persona").dataset.usuario; b.disabled = true;
+    try { await API.invitacionBorrar(u); avisoConfig(`Se canceló la autorización de ${u}.`); }
+    catch (err) { avisoConfig(err.message, true); }
+    await cargarConfig();
+  });
+
+  // Cambiar rol, activar y quitar acceso
+  $("dlg-config").addEventListener("change", (e) => {
+    const f = e.target.closest(".persona[data-id]");
+    // En "Sin acceso" el rol se elige y se guarda al tocar Activar
+    if (e.target.matches("[data-rol]") && f && f.dataset.sin === "0") guardarPersona(f, true);
+  });
+  $("dlg-config").addEventListener("click", (e) => {
+    const f = e.target.closest(".persona[data-id]"); if (!f) return;
+    const a = e.target.closest("[data-activar]");
+    if (a && !a.disabled) { guardarPersona(f, true); return; }
+    const sw = e.target.closest("[data-activo]");
+    if (sw && !sw.disabled) guardarPersona(f, false);
+  });
+  async function guardarPersona(fila, activo) {
     const id = fila.dataset.id, rol = fila.querySelector("[data-rol]").value;
-    const activo = fila.querySelector("[data-activo]").getAttribute("aria-checked") === "true";
+    const v = S.vendedores.get(id) || {}, nombre = v.nombre || v.usuario || "La cuenta";
     fila.querySelectorAll("select, button").forEach((x) => (x.disabled = true));
-    try { await API.equipoCambiar(id, rol, activo); toast(activo ? "Guardado." : "Cuenta desactivada: sus charlas volvieron a la cola."); }
-    catch (e) { toast(e.message, true); }
-    await abrirEquipo();
+    try {
+      await API.equipoCambiar(id, rol, activo);
+      avisoConfig(activo ? (fila.dataset.sin === "1" ? `${nombre} ya puede usar la bandeja como ${rolTexto(rol).toLowerCase()}.` : `Rol de ${nombre}: ${rolTexto(rol).toLowerCase()}.`) : `${nombre} ya no tiene acceso: sus charlas volvieron a la cola.`);
+    } catch (err) { avisoConfig(err.message, true); }
+    await cargarConfig();
+  }
+  $("dlg-config").addEventListener("click", (e) => { if (e.target === $("dlg-config")) avisoConfig(""); });
+
+  // Cambios del equipo en vivo: la insignia se actualiza y avisa cuando alguien pide acceso
+  async function alVendedor(v, tipo) {
+    if (!v || !S.yo) return;
+    const antes = S.vendedores.get(v.id);
+    if (tipo === "DELETE") S.vendedores.delete(v.id); else S.vendedores.set(v.id, { ...(antes || {}), ...v });
+    // Si cambiaron mi propio acceso o mi rol, la página se acomoda sola
+    if (v.id === S.yo.id && tipo !== "DELETE" && (v.activo === false || v.rol !== S.yo.rol)) { location.reload(); return; }
+    if (!sup()) return;
+    pintarInsignia();
+    if (tipo === "INSERT" && !v.activo && S.cargado) toast(`${v.nombre || v.usuario} entró con su cuenta Cindy y pide acceso. Está en Configuración.`);
+    if ($("dlg-config").open) cargarConfig();
   }
 
   // ---------- Arranque ----------
@@ -529,7 +682,7 @@
     let yo;
     try { yo = await API.yo(); } catch (e) { mostrarLogin(e.message, true); return; }
     if (!yo || !yo.activo) {
-      mostrarLogin("Tu cuenta Cindy (" + ((yo && (yo.nombre || yo.usuario)) || "sin nombre") + ") ya quedó registrada. Pedile a un supervisor que la active en Equipo y volvé a entrar.", true);
+      mostrarLogin("Tu cuenta Cindy (" + ((yo && (yo.nombre || yo.usuario)) || "sin nombre") + ") ya quedó registrada. Pedile a un supervisor que la active en Configuración y volvé a entrar.", true);
       return;
     }
     S.yo = yo;
@@ -537,8 +690,7 @@
     $("usuario-nombre").textContent = yo.nombre || yo.usuario;
     $("usuario-rol").textContent = yo.rol; $("usuario-rol").className = "rol " + yo.rol;
     $("btn-salir").innerHTML = I("salir");
-    $("btn-equipo").hidden = !sup();
-    $("btn-equipo").innerHTML = I("equipo") + "Equipo";
+    $("btn-config").hidden = !sup();
     if (arrancado) return;
     arrancado = true;
     $("ic-buscar").outerHTML = I("buscar");
@@ -547,12 +699,14 @@
     $("lista").innerHTML = Array.from({ length: 5 }, () => '<div style="display:flex;gap:10px;padding:10px"><span class="esq" style="width:42px;height:42px;border-radius:50%"></span><span style="flex:1"><span class="esq" style="height:13px;width:60%;margin:4px 0 8px"></span><span class="esq" style="height:11px;width:85%"></span></span></div>').join("");
     try {
       (await API.vendedores()).forEach((v) => S.vendedores.set(v.id, v));
+      pintarInsignia();
       for (const c of await API.chats()) { S.chats.set(c.telefono, c); if (P.enCola(c)) S.enCola.add(c.telefono); }
       S.cargado = true;
       pintarLista();
     } catch (e) { toast(e.message, true); }
-    API.escuchar({ chat: (c) => c && c.telefono && refrescarChat(c.telefono), mensaje: alMensaje,
-      entrega: (e) => { if (registrarEntrega(e) && S.sel && (S.mensajes.get(S.sel) || []).some((m) => m.wamid === e.wamid)) pintarMensajes(false); }, estado: (s) => { if (s === "CHANNEL_ERROR" || s === "TIMED_OUT") toast("Se cortó la conexión en vivo. Reintentando…", true); } });
+    API.escuchar({ chat: (c) => c && c.telefono && refrescarChat(c.telefono), mensaje: alMensaje, vendedor: alVendedor,
+      entrega: (e) => { if (registrarEntrega(e) && S.sel && (S.mensajes.get(S.sel) || []).some((m) => m.wamid === e.wamid)) pintarMensajes(false); }, estado: alEstadoVivo });
+    if (!API.demo) setInterval(() => { latidos++; if (!enVivo || latidos % 4 === 0) resincronizar(); }, 15000);
     // Contadores de espera y alerta repetida mientras haya charlas sin tomar
     setInterval(() => { pintarLista(); if (S.sel) { pintarCabecera(); } }, 30000);
     setInterval(() => {

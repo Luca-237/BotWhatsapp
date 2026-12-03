@@ -10,7 +10,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;600;700&family=Karla:wght@400;500;600;700&display=swap" rel="stylesheet">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='16' fill='%23e84e1b'/%3E%3Ctext x='16' y='23' text-anchor='middle' font-family='Georgia,serif' font-size='20' fill='%23fff'%3EC%3C/text%3E%3C/svg%3E">
-<link rel="stylesheet" href="css/app.css?v=20261203.2">
+<link rel="stylesheet" href="css/app.css?v=20261203.4">
 </head>
 <body>
 
@@ -39,8 +39,9 @@
 <div class="app" id="app" hidden>
   <header class="barra">
     <div class="marca"><span class="isotipo" aria-hidden="true">C</span><span><span class="titulo">Bandeja de WhatsApp</span><span class="sub">Personalizados</span></span></div>
+    <span class="estado-vivo" id="estado-vivo" data-estado="caida" role="status" title="Conectando en vivo…"><span class="punto-vivo"></span><span class="t">Conectando…</span></span>
     <button type="button" class="pastilla-alerta" id="activar-alertas" hidden></button>
-    <button type="button" class="btn-sec" id="btn-equipo" hidden></button>
+    <button type="button" class="btn-sec" id="btn-config" hidden></button>
     <button type="button" class="btn-icono plano" id="btn-sonido" aria-label="Sonido de alertas"></button>
     <button type="button" class="btn-icono plano" data-tema-boton aria-label="Cambiar tema"></button>
     <div class="usuario"><span class="nombre-usuario" id="usuario-nombre"></span><span class="rol" id="usuario-rol"></span></div>
@@ -95,24 +96,53 @@
   </main>
 </div>
 
-<!-- Equipo (supervisores y admins) -->
-<dialog class="dlg" id="dlg-equipo" aria-labelledby="equipo-titulo">
-  <header class="dlg-head"><h3 id="equipo-titulo">Equipo de la bandeja</h3><button type="button" class="btn-icono plano" id="equipo-cerrar" aria-label="Cerrar"></button></header>
-  <p class="dlg-sub">Las cuentas Cindy aparecen acá la primera vez que entran. Activalas y elegí su rol.</p>
-  <div id="equipo-lista"></div>
+<!-- Configuración (supervisores y admins): quién usa la bandeja -->
+<dialog class="dlg dlg-config" id="dlg-config" aria-labelledby="config-titulo">
+  <header class="dlg-head"><h3 id="config-titulo">Configuración</h3><button type="button" class="btn-icono plano" id="config-cerrar" aria-label="Cerrar"></button></header>
+  <div class="config-cuerpo">
+    <div class="config-aviso" id="config-aviso" role="status" aria-live="polite"></div>
+    <section class="config-sec">
+      <h4>Dar acceso a una cuenta Cindy</h4>
+      <p class="config-ayuda">Escribí el usuario con el que entra a los programas de Cindy. Si todavía no entró a la bandeja, queda autorizada y se activa sola la primera vez que entre; si ya entró, se activa ahora.</p>
+      <form class="config-form" id="config-invitar" autocomplete="off">
+        <input id="config-usuario" type="text" placeholder="Usuario de la cuenta Cindy (ej. mariela)" maxlength="60" aria-label="Usuario de la cuenta Cindy" autocapitalize="none" spellcheck="false">
+        <select id="config-rol" aria-label="Rol"></select>
+        <button type="submit" class="btn-sec primario" id="config-dar"></button>
+      </form>
+      <div id="config-invitadas"></div>
+    </section>
+    <section class="config-sec" id="config-sin-sec" hidden>
+      <h4>Sin acceso <span class="cuenta" id="config-sin-n"></span></h4>
+      <p class="config-ayuda">Entraron con su cuenta Cindy pero todavía no pueden usar la bandeja.</p>
+      <div id="config-sin"></div>
+    </section>
+    <section class="config-sec">
+      <h4>Equipo <span class="cuenta" id="config-eq-n"></span></h4>
+      <div id="config-equipo"></div>
+    </section>
+    <section class="config-sec">
+      <h4>Qué puede hacer cada rol</h4>
+      <ul class="config-roles">
+        <li><b>Vendedor</b>: toma charlas, responde, las suelta y las cierra (las suyas).</li>
+        <li><b>Supervisor</b>: además maneja cualquier charla y da acceso al equipo.</li>
+        <li><b>Admin</b>: todo lo anterior, y es el único que da o quita el rol admin.</li>
+      </ul>
+      <p class="config-ayuda">Al quitarle el acceso a alguien, sus charlas vuelven a la cola de espera.</p>
+    </section>
+  </div>
 </dialog>
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.4/dist/umd/supabase.js"></script>
-<script src="js/config.js?v=20261203.2"></script>
-<script src="js/cuenta-cindy.js?v=20261203.2"></script>
-<script src="js/iconos.js?v=20261203.2"></script>
-<script src="js/prioridad.js?v=20261203.2"></script>
-<script src="js/alertas.js?v=20261203.2"></script>
-<script src="js/api.js?v=20261203.2"></script>
+<script src="js/config.js?v=20261203.4"></script>
+<script src="js/cuenta-cindy.js?v=20261203.4"></script>
+<script src="js/iconos.js?v=20261203.4"></script>
+<script src="js/prioridad.js?v=20261203.4"></script>
+<script src="js/alertas.js?v=20261203.4"></script>
+<script src="js/api.js?v=20261203.4"></script>
 <script>
   // Modo demo (solo en la PC): ?demo=vendedor o ?demo=supervisor, sin base ni WhatsApp
-  if (/[?&]demo=/.test(location.search) && /^(localhost|127\.0\.0\.1)$/.test(location.hostname)) document.write('<script src="js/api-demo.js?v=20261203.2"><\/script>');
+  if (/[?&]demo=/.test(location.search) && /^(localhost|127\.0\.0\.1)$/.test(location.hostname)) document.write('<script src="js/api-demo.js?v=20261203.4"><\/script>');
 </script>
-<script src="js/app.js?v=20261203.2"></script>
+<script src="js/app.js?v=20261203.4"></script>
 </body>
 </html>

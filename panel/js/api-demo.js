@@ -10,6 +10,7 @@
   const OTRO = { id: "user_luciano", nombre: "Luciano", usuario: "luciano", rol: "vendedor", activo: true, ultimo_ingreso: new Date(Date.now() - 864e5).toISOString() };
   const NUEVA = { id: "user_brenda", nombre: "Brenda", usuario: "brenda", rol: "vendedor", activo: false, ultimo_ingreso: new Date(Date.now() - 3600e3).toISOString() };
   const VEND = [YO, OTRO, NUEVA];
+  const INV = [{ usuario: "mariela", rol: "supervisor", creado_en: new Date(Date.now() - 7200e3).toISOString() }];
   const ahora = Date.now();
   const hace = (min) => new Date(ahora - min * 60e3).toISOString();
   const oyentes = [];
@@ -92,6 +93,27 @@
     entrar() {},
     async salir() { location.search = ""; },
     async yo() { return YO; },
+    async invitaciones() { await esperar(150); if (YO.rol === "vendedor") return []; return INV.map((i) => ({ ...i })); },
+    async invitar(usuario, r) {
+      await esperar(250);
+      const u = String(usuario || "").trim().toLowerCase();
+      if (YO.rol === "vendedor") throw new Error("Solo un supervisor o admin cambia el equipo");
+      if (!u) throw new Error("Escribí el usuario de la cuenta Cindy");
+      if (/\s/.test(u) || u.length > 60) throw new Error("Ese usuario no es válido (sin espacios, hasta 60 caracteres)");
+      if (r === "admin" && YO.rol !== "admin") throw new Error("Solo un admin da el rol admin");
+      const v = VEND.find((x) => x.usuario === u);
+      if (v) {
+        if (v.id === YO.id) throw new Error("Esa es tu propia cuenta");
+        Object.assign(v, { rol: r, activo: true });
+        emitir("vendedor", { ...v }, "UPDATE");
+        return "activada";
+      }
+      const i = INV.findIndex((x) => x.usuario === u);
+      if (i >= 0) INV.splice(i, 1);
+      INV.unshift({ usuario: u, rol: r, creado_en: new Date().toISOString() });
+      return "invitada";
+    },
+    async invitacionBorrar(usuario) { await esperar(150); const i = INV.findIndex((x) => x.usuario === String(usuario).toLowerCase()); if (i >= 0) INV.splice(i, 1); },
     async equipoCambiar(id, r, activo) {
       await esperar(200);
       if (YO.rol === "vendedor") throw new Error("Solo un supervisor o admin cambia el equipo");
@@ -150,6 +172,15 @@
       const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="140"><rect width="240" height="140" rx="14" fill="#1d3557"/><text x="120" y="82" text-anchor="middle" font-family="Georgia" font-size="34" fill="#fff">LOGO</text></svg>';
       return URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
     },
-    escuchar(o) { oyentes.push(o); setTimeout(() => o.estado && o.estado("SUBSCRIBED"), 300); return () => oyentes.splice(oyentes.indexOf(o), 1); },
+    // Solo para probar a mano (consola): simula un corte del WebSocket o un mensaje que llegó sin aviso
+    __estado(e) { emitir("estado", e); },
+    __sinAviso(t, texto) { msgs.push({ wamid: wid(), telefono: t, direccion: "entrante", tipo: "text", texto, enviado_en: new Date().toISOString(), autor: null, crudo: {} }); },
+    escuchar(o) {
+      // Demo del supervisor: a los 15 s una cuenta nueva entra y pide acceso
+      if (YO.rol !== "vendedor" && !VEND.some((v) => v.id === "user_tomas")) setTimeout(() => {
+        const t = { id: "user_tomas", nombre: "Tomás", usuario: "tomas", rol: "vendedor", activo: false, ultimo_ingreso: new Date().toISOString() };
+        VEND.push(t); emitir("vendedor", { ...t }, "INSERT");
+      }, 15000);
+      oyentes.push(o); setTimeout(() => o.estado && o.estado("SUBSCRIBED"), 300); return () => oyentes.splice(oyentes.indexOf(o), 1); },
   };
 })();
