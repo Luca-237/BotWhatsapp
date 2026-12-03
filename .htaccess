@@ -3,6 +3,12 @@
 Options -Indexes
 DirectoryIndex index.html
 RewriteEngine On
+
+# Siempre por HTTPS (la cuenta Cindy y las notificaciones lo necesitan)
+RewriteCond %{HTTPS} off
+RewriteCond %{HTTP:X-Forwarded-Proto} !https
+RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
+
 RewriteCond %{REQUEST_URI} !^/panel/
 RewriteRule ^(.*)$ panel/$1 [L]
 
