@@ -1,0 +1,134 @@
+# Guion del bot de personalizados
+
+> **Cómo editar este archivo**
+> - Cambiá los textos que están debajo de cada título. **No cambies los títulos** (las líneas que empiezan con `##`): el bot los usa para saber qué texto es cada uno.
+> - Las líneas que empiezan con `- ` son las **opciones** (botones o listas). Podés cambiarles el texto, pero **no agregar ni quitar** opciones.
+> - Largo máximo: botones **20 caracteres**, opciones de lista **24**, cada mensaje **1.024**.
+> - `{nombre}` se reemplaza por el nombre del cliente. Si todavía no lo dijo, se borra solo (y la coma de antes también).
+> - `{espera}` se reemplaza por "Espera en horario" o "Espera fuera de horario" según la hora.
+> - Las líneas que empiezan con `>` son notas para quien edita: el bot no las lee.
+> - Antes de publicarlo, corré `npm run guion` para revisar que esté todo bien. Después subilo a Supabase (ver PUESTA-EN-MARCHA.md).
+
+## Configuración
+- Catálogo: catalogo.pdf
+- Nombre del catálogo: Catálogo de personalizados.pdf
+- Horario de atención: 09:00 a 16:50
+- Palabras para pedir una persona: asesor, hablar con alguien, una persona, humano, vendedor
+- Texto del anuncio: quiero info de productos personalizados
+- Botón de las listas: Ver opciones
+
+> Catálogo: si es un nombre de archivo, se busca en Supabase Storage (carpeta "bot"). También puede ser un link completo (https://...). Si se deja vacío, el bot no manda PDF.
+> Horario de atención: de lunes a viernes, hora de Buenos Aires.
+
+## Saludo
+¡Hola! 👋 Soy el asistente de Cindy Mayorista. Te ayudo con los productos personalizados con el logo de tu empresa. ¿Cómo te llamás?
+
+## Para quién
+¡Gracias, {nombre}! Para orientarte mejor: ¿para quién son los productos?
+- Para mi empresa
+- Para revender
+- Para mí
+
+## Respuesta para revender
+¡Genial! Para comprar para tu negocio te paso con nuestra atención mayorista.
+
+## Respuesta para mí
+¡Gracias por escribirnos! Por ahora los personalizados los hacemos solo para empresas. Si en algún momento lo necesitás para tu empresa, escribinos y lo vemos 😊
+
+## Empresa
+¿Cómo se llama la empresa y a qué se dedica?
+
+## Ciudad
+¿De qué ciudad nos escribís?
+
+## Ocasión
+¡Buenísimo! ¿Para qué ocasión es el regalo?
+- Regalo a empleados
+- Regalo a clientes
+- Evento o feria
+- Fin de año
+- Otra ocasión
+
+## Catálogo
+Te paso nuestro catálogo de productos personalizables 👇 Son ejemplos de trabajos que ya hicimos: cuando armamos tu propuesta confirmamos qué hay disponible.
+
+## Productos
+¿Qué tipo de producto te interesa más?
+- Valijas y bolsos
+- Mochilas
+- Térmicos y botellas
+- Accesorios de viaje
+- Gorros
+- Todavía no sé
+
+## Algo más
+¿Querés sumar otro tipo de producto o algún modelo puntual del catálogo? Podés escribírmelo.
+- No, sigamos
+
+## Cantidad
+¿Más o menos cuántas unidades necesitás?
+- Hasta 20
+- 21 a 50
+- 51 a 200
+- 201 a 1.000
+- Más de 1.000
+
+## Fecha
+¿Para cuándo lo necesitás?
+- Este mes
+- En 1 o 2 meses
+- Sin fecha fija
+
+## Logo
+¿Tenés el logo de la empresa? Si podés, mandalo por acá (lo ideal es PDF, AI o PNG con fondo transparente).
+- Lo mando ahora
+- Lo mando después
+- No tengo logo
+
+## Logo: esperando el archivo
+Dale, mandalo por acá cuando quieras 📎
+
+## Logo: recibido
+¡Recibido! 🙌
+
+## Logo: lo manda después
+Dale, se lo podés mandar después a quien te atienda.
+
+## Logo: no tiene
+No hay problema, lo vemos juntos.
+
+## Logo: todavía no llegó
+Estoy esperando el archivo del logo 📎 Si preferís, mandalo después a quien te atienda.
+
+## Condiciones
+Así trabajamos los personalizados:
+1️⃣ Elegís los productos
+2️⃣ Nos mandás el logo
+3️⃣ Te mostramos cómo queda antes de producir
+4️⃣ Producimos y te lo enviamos
+
+Los precios son + IVA y te armamos una propuesta a medida según productos y cantidades. Enviamos a todo el país por el transporte que elijas.
+
+## Pase al equipo
+¡Listo, {nombre}! Ya le pasé todo a nuestro equipo de ventas. En breve te escribe una persona para mandarte la propuesta 🧡
+
+## Pase al equipo fuera de horario
+¡Listo, {nombre}! Ya le pasé todo a nuestro equipo. {espera}
+
+## Pase por pedido de asesor
+¡Dale, {nombre}! Te paso con una persona del equipo con lo que ya me contaste. {espera}
+
+## Pase porque no entiende
+Disculpá, {nombre}, te paso con una persona del equipo para seguir. {espera}
+
+## Espera en horario
+En breve te escribe.
+
+## Espera fuera de horario
+Ahora estamos fuera de horario (atendemos de lunes a viernes de {horario}): te escribimos el próximo día hábil a primera hora.
+
+## No entendí un texto
+Perdón, no pude entenderlo. ¿Me lo escribís?
+
+## No entendí una opción
+Perdón, no te entendí. Elegí una de las opciones 👇

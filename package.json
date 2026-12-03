@@ -1,0 +1,13 @@
+{
+  "name": "bot-whatsapp-personalizados",
+  "private": true,
+  "type": "module",
+  "description": "Bot de WhatsApp de personalizados (DTF) de Cindy Mayorista, sobre la API oficial de Meta y Supabase.",
+  "scripts": {
+    "test": "node --test \"pruebas/*.test.*\"",
+    "guion": "node scripts/guion.mjs"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.5.13"
+  }
+}

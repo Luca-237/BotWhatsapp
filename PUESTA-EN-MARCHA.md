@@ -1,0 +1,169 @@
+# Bot de WhatsApp: puesta en marcha
+
+Pasos para dejar andando el entorno de prueba (fase 3) y, más adelante, el número real (fase 9).
+Plan completo y orden de las fases: https://claude.ai/artifact/7XkyCPfbasVZmn8H8NaRSF
+
+**Regla fija:** ninguna contraseña, PIN, token ni clave va en este repo, en el vault ni en el chat. Van al gestor de contraseñas o a los secretos de Supabase.
+
+---
+
+## 0. El teléfono de la línea nueva
+
+Con la API oficial, WhatsApp no vive en el celular: vive en los servidores de Meta y el bot contesta desde Supabase. La línea solo sirve para recibir **una vez** el código de verificación (por SMS o llamada), y de nuevo solo si Meta pide volver a verificar.
+
+**Lo más importante: no instalar WhatsApp ni WhatsApp Business con ese chip, ni "para probar".** Un número que está en la app no se puede registrar en la API hasta borrar esa cuenta.
+
+1. **El chip:** puede ir en cualquier celular, aunque sea viejo y sin datos. Tiene que poder recibir SMS y llamadas. Si al chip ya le instalaron WhatsApp, antes de la fase 9 hay que borrar esa cuenta desde la app (Ajustes, Cuenta, Eliminar cuenta).
+2. **En el celular:** sin WhatsApp, sin WhatsApp Business y sin transferir un respaldo de otro teléfono. Si se puede, desactivar el buzón de voz (si Meta manda el código por llamada y atiende el buzón, se pierde).
+3. **Que la línea no se dé de baja:** si es prepaga, hacerle una carga cada tanto (preguntar a la compañía cuánto aguanta sin uso). Si se pierde la línea, se pierde la forma de volver a verificar el número del bot.
+4. **Dónde queda:** en la oficina, cargado y con una etiqueta "Línea del bot de WhatsApp: no instalar WhatsApp". Responsable: Luca.
+5. **Al gestor de contraseñas:** número completo, compañía, a nombre de quién está, PIN y PUK del chip. Más adelante, el PIN de 6 dígitos de WhatsApp (paso 9 del alta).
+6. **No es un teléfono de prueba:** para probar el bot se usan los celulares de cada uno (con su WhatsApp de siempre), cargados como destinatarios del número de prueba de Meta (sección 3). La línea nueva no se carga ahí.
+7. **Cuándo se usa:** recién en la fase 9 (sección 6). Hasta entonces queda guardada.
+
+Formato para Meta: país Argentina (+54) y el número con la característica sin 0 y sin 15. WhatsApp escribe los celulares argentinos con un 9 adelante (549...): si el formulario de Meta rechaza el número sin el 9, probar con el 9.
+
+---
+
+## 1. Supabase (proyecto de prueba)
+
+1. Crear un proyecto nuevo, por ejemplo **"bot-whatsapp"**, en la región **São Paulo (sa-east-1)**, como Consultas y ventas. La región no se cambia después.
+2. **SQL Editor**: pegar y correr `supabase/migrations/20261113100000_esquema_inicial.sql`. Se puede volver a correr.
+3. **Edge Functions, Deploy a new function**: nombre `whatsapp-webhook`, contenido de `supabase/functions/whatsapp-webhook/index.ts`. **Apagar "Verify JWT"**: Meta no manda un JWT de Supabase; la función valida la firma de Meta en su lugar.
+4. Anotar la URL de la función: `https://<ref-del-proyecto>.supabase.co/functions/v1/whatsapp-webhook`.
+
+## 2. Meta: app de prueba
+
+Hace falta acceso al portfolio comercial de Meta de Bags Store SRL (el de las páginas y los anuncios). Si no lo tenés, lo pide Mauricio.
+
+1. En **developers.facebook.com**, Mis apps, **Crear app**, caso de uso con WhatsApp / tipo **Business**, conectada al portfolio de Bags Store SRL.
+2. Sumar el producto **WhatsApp**. En **Configuración de la API** Meta da:
+   - un **número de prueba** gratis,
+   - un **token temporal** (dura 24 h),
+   - el **Phone number ID** del número de prueba y el **WhatsApp Business Account ID**,
+   - un ejemplo de pedido con la **versión de la API** (`vNN.0`): esa es la que va en `WA_GRAPH_VERSION`.
+3. En **Para (destinatarios)** cargar hasta 5 celulares del equipo. Cada uno recibe un código por WhatsApp para confirmar.
+4. En **Configuración de la app, Básica**: tocar "Mostrar" en la **clave secreta de la app**.
+
+## 3. Secretos de la función
+
+Supabase, Edge Functions, **Secrets**:
+
+| Secreto | Qué va |
+|---|---|
+| `WA_VERIFY_TOKEN` | Un texto largo inventado por nosotros (por ejemplo 32 letras y números al azar). El mismo se carga en Meta en la sección 4. |
+| `WA_APP_SECRET` | La clave secreta de la app (sección 2, paso 4). |
+| `WA_TOKEN` | El token temporal de 24 h para la primera prueba. Después, el del usuario del sistema (ver abajo). |
+| `WA_GRAPH_VERSION` | La versión del ejemplo de Meta, con la forma `vNN.0`. |
+| `WA_PHONE_NUMBER_ID` | Opcional: el Phone number ID; si está, se ignoran avisos de otros números. |
+| `WA_ECO` | `1` mientras se prueba: el bot contesta "Recibido" a cada mensaje nuevo. Sacarlo cuando llegue el motor (fase 4). |
+
+`SUPABASE_URL` y la clave de servicio ya vienen cargadas en toda función.
+
+**Para no renovar el token cada día:** en la configuración del portfolio, **Usuarios del sistema**, crear uno (por ejemplo "bot-whatsapp"), darle acceso total a la app y a la cuenta de WhatsApp, y **Generar token** con los permisos `whatsapp_business_messaging` y `whatsapp_business_management`. Ese token reemplaza a `WA_TOKEN`. Es el paso 10 del alta y se puede hacer ya.
+
+## 4. Conectar el webhook
+
+1. En la app, **WhatsApp, Configuración, Webhook, Editar**:
+   - **URL de devolución de llamada**: la URL de la función (sección 1, paso 4).
+   - **Token de verificación**: el mismo texto de `WA_VERIFY_TOKEN`.
+2. **Verificar y guardar.** Si falla: revisar que "Verify JWT" esté apagado y que el token sea idéntico (sin espacios).
+3. En **Campos del webhook**, suscribir **messages**.
+4. **Suscribir la app a la cuenta de WhatsApp** (también para el número de prueba). Sin esto, el botón "Probar" llega a la función pero los mensajes reales no: Meta solo los muestra en el visor del panel ("Revisa los webhooks de prueba"). Se hace en el **Explorador de la API Graph** (developers.facebook.com/tools/explorer) con la app del bot elegida:
+   - `GET <ID de la cuenta de WhatsApp>/subscribed_apps`: si solo aparece "WA DevX Webhook Events 1P App", falta.
+   - `POST <ID de la cuenta de WhatsApp>/subscribed_apps`: responde `{"success": true}` y la app queda en la lista.
+   - Repetirlo para la cuenta de WhatsApp de la línea real cuando se registre (fase 9).
+
+## 5. Primera prueba (fin de la fase 3)
+
+1. Desde **Configuración de la API**, mandar la plantilla `hello_world` a tu celular (que ya está en la lista de destinatarios).
+2. Contestar desde tu celular con cualquier texto.
+3. En Supabase, **Table Editor**: el mensaje aparece en `wa_mensajes` y tu número en `wa_chats`. Con `WA_ECO=1`, en el celular llega "Recibido. Esto es una prueba del bot de Cindy Mayorista."
+4. Si no llega nada: **Edge Functions, whatsapp-webhook, Logs**.
+   - `firma inválida`: `WA_APP_SECRET` no es la clave de esta app.
+   - `no se pudo guardar`: la migración no está corrida.
+   - `no se pudo contestar ... not in allowed list`: el número no está en los destinatarios o Meta lo espera con otro formato (probar cargarlo con o sin el 9).
+   - Sin ninguna línea: el campo `messages` no está suscripto o la URL está mal.
+
+**Fase 3 terminada** cuando un mensaje de un tester queda guardado en la base.
+
+## 5 bis. Motor de conversación (fase 4)
+
+1. Pegar `supabase/functions/whatsapp-webhook/index.ts` en la función y **Deploy**.
+2. En **Secrets**, borrar `WA_ECO` (o ponerlo en `0`): con `1` el bot solo contesta "Recibido".
+3. El catálogo y los textos están en Supabase Storage, bucket público **`bot`**: `catalogo.pdf` y `guion.md`. Opcional: `WA_CATALOGO_URL` con otro link pisa el de `guion.md`.
+4. Probar desde un celular cargado en la lista: escribir "hola" y seguir el guion. El paso, las respuestas y el estado (`bot`, `humano`, `cerrado`) quedan en `wa_chats`.
+5. **Volver a probar desde cero:** en `wa_chats`, borrar la fila del número o poner `estado = cerrado`. Con `estado = humano` el bot no contesta (una persona tomó la charla).
+
+## 5 ter. Cambiar los textos del bot (GUION.md)
+
+1. Editar `GUION.md` (las instrucciones están al principio del archivo).
+2. Correr `npm run guion`: revisa que esté bien (cantidad de opciones, largos, secciones) y actualiza la copia interna de la función.
+3. Subir el archivo a Supabase: **Storage → bot → Upload**, con el nombre **`guion.md`** (reemplaza al anterior).
+4. El bot lo toma solo en menos de un minuto; no hace falta desplegar. Si el archivo publicado tiene errores, el bot usa la copia interna y lo avisa en los logs.
+5. Para cambiar el catálogo: subir el PDF nuevo como `catalogo.pdf` al mismo bucket (o cambiar la línea "Catálogo" del guion).
+
+Volver a desplegar la función solo hace falta si cambió el código (o para actualizar la copia interna del guion).
+
+## 5 quater. Bandeja de los vendedores (fase 6)
+
+Panel web en `panel/` (diseño moderno de Cindy, tipo Skype: lista de charlas, charla y ficha). Los cambios llegan en vivo por **Supabase Realtime** (WebSocket).
+
+**Ingreso: solo con la cuenta Cindy (Clerk)**, la misma de rótulos, RRHH y Minorista. No hay usuarios ni contraseñas propios de la bandeja.
+
+1. **Authentication → Sign In / Providers → Third-Party Auth → Add provider → Clerk**, dominio `https://nice-arachnid-8864.clerk.accounts.dev` (instancia Development; cambia cuando se pase a Production). *Hecho el 03/12/2026.*
+2. **SQL Editor**: correr `supabase/migrations/20261203100000_panel_vendedores.sql` (vendedores por cuenta Cindy, tomar/soltar/cerrar, equipo, permisos y tiempo real). Se puede volver a correr; si ya estaba corrida la versión anterior (con usuarios de Supabase), la convierte sola.
+3. **Edge Functions → Deploy a new function**: nombre `panel`, contenido de `supabase/functions/panel/index.ts`. **Apagar "Verify JWT"** (el token de Clerk no lo valida el gateway; la función le pregunta a la base quién es). Usa los mismos secretos del webhook (`WA_TOKEN`, `WA_GRAPH_VERSION`). Hace falta redesplegarla cada vez que cambia (03/12: se sumó el envío de adjuntos).
+4. Volver a desplegar `whatsapp-webhook` con el código actual (guarda el motivo de la derivación y los datos para la urgencia).
+5. `panel/js/config.js` ya tiene `supabaseKey` (publishable) y `clerkPublishableKey` (las dos son públicas).
+6. Subir la carpeta `panel/` al hosting (Ferozo) o abrirla con un servidor local.
+7. **Primer ingreso**: la **primera** cuenta Cindy que entra queda **admin y activa**: conviene que sea Luca o Mauricio. Las siguientes quedan registradas **desactivadas**: un supervisor o admin las activa y elige el rol en **Equipo** (botón arriba). Solo un admin da o quita el rol admin; nadie se cambia a sí mismo. Al desactivar a alguien, sus charlas vuelven a la cola.
+
+Roles: `vendedor` (toma, responde, suelta y cierra las suyas), `supervisor` (además maneja cualquier charla y el equipo), `admin` (todo, y da el rol admin).
+
+**Cómo funciona:**
+- **En espera**: charlas que el bot derivó y nadie tomó, ordenadas por color (rojo desde 10 min o con la ventana de 24 h por vencer, amarillo desde 3 min, verde) y dentro de cada color por urgencia (pidió una persona, volumen grande, lo necesita este mes).
+- **Tomar**: la charla queda a tu nombre y desaparece de la cola de los demás (si dos tocan a la vez, gana uno y el otro ve quién la tomó). **Soltar** la devuelve a la cola sin perder su espera. **Cerrar** termina la atención: si el cliente vuelve a escribir, lo atiende el bot desde el principio.
+- **Alertas**: sonido al entrar una charla (más agudo si es urgente), que se repite cada 45 s mientras haya charlas sin tomar; título de la pestaña con el contador; notificación del sistema si la pestaña está de fondo. El navegador pide un clic ("Activar alertas") antes de dejar sonar.
+- **Responder**: solo quien tomó la charla (o un supervisor) y dentro de las 24 h del último mensaje del cliente. Los archivos que manda el cliente (logo) se abren con "Ver".
+
+**Probar sin base**: servidor local en `panel/` y abrir `http://localhost:PUERTO/?demo=vendedor` (o `?demo=supervisor`). Llega una charla nueva cada 40 s y el cliente de prueba contesta.
+
+## 6. Número real (fase 9, más adelante)
+
+Orden, con la línea de la sección 0:
+
+1. **WhatsApp Manager, Números de teléfono, Agregar**: nombre visible "Cindy Mayorista" (Meta lo revisa) y categoría.
+2. Verificar con el código que llega a la línea nueva por SMS (o llamada).
+3. Registrar el número por API con un PIN de 6 dígitos inventado (verificación en dos pasos). El PIN va al gestor de contraseñas. Tope: 10 intentos cada 72 h.
+4. Suscribir la app a la cuenta de WhatsApp (`subscribed_apps`); sin eso no llegan los mensajes del número real.
+5. Pasar la app a **modo Live** (pide la URL de la política de privacidad de cindymayorista.com.ar).
+6. Perfil del negocio, plantilla para retomar charlas pasadas 24 h y conexión con el anuncio.
+
+Desde que el número queda registrado en la API, ya no se puede usar en la app de WhatsApp: se atiende desde la bandeja (fase 6).
+
+---
+
+## Probar en la PC
+
+```bash
+npm install
+npm test
+```
+
+Prueba la función (firma, verificación, lectura de avisos, envío, eco sin duplicados) con avisos de ejemplo, y corre la migración en un Postgres en memoria (PGlite) para probar que no se duplican mensajes, la ventana de 24 h y los permisos. No usa internet ni WhatsApp.
+
+
+### Adjuntos desde la bandeja (03/12/2026)
+
+El vendedor puede mandar archivos con el clip, arrastrándolos a la charla o pegando una imagen (Ctrl+V). El texto que escriba va al pie.
+
+| Tipo | Formatos | Máximo | Llega como |
+|---|---|---|---|
+| Imagen | JPG, PNG | 5 MB | foto |
+| Otras imágenes | WEBP, GIF | 16 MB | documento |
+| Documento | PDF, Word, Excel, PowerPoint, TXT, CSV | 16 MB | documento con su nombre |
+| Video | MP4, 3GP | 16 MB | video |
+| Audio | AAC, MP3, M4A, AMR, OGG | 16 MB | audio (sin pie) |
+
+Las mismas reglas que para escribir: la charla tiene que ser tuya (o ser supervisor) y estar dentro de las 24 h. La función `panel` sube el archivo a Meta (`/{numero}/media`) y manda el mensaje con ese id; queda guardado en `wa_mensajes` con `media_id` y `media_tipo`, así se puede volver a abrir desde la bandeja (Meta lo guarda unos 30 días).

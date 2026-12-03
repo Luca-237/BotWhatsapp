@@ -1,0 +1,683 @@
+// =====================================================================
+//  Edge Function: whatsapp-webhook (bot de personalizados de Cindy Mayorista).
+//  Recibe los avisos de la API oficial de WhatsApp (Cloud API de Meta).
+//
+//  GET   Meta verifica la URL una vez, al configurar el webhook: si el token
+//        coincide con WA_VERIFY_TOKEN se devuelve hub.challenge.
+//  POST  Meta manda mensajes y estados. Se valida la firma X-Hub-Signature-256
+//        con la clave secreta de la app (WA_APP_SECRET) sobre el cuerpo tal
+//        cual llegó, se guarda todo con wa_guardar_eventos (sin duplicados) y
+//        se responde 200. Si la base falla se responde 500 y Meta reintenta.
+//
+//  Fase 4: el motor de conversación sigue el guion de personalizados (11 pasos)
+//  y guarda en wa_chats el paso, las respuestas y el estado (bot, humano o
+//  cerrado). Con WA_ECO=1 contesta solo "Recibido" (modo de prueba de la fase 3).
+//
+//  Secretos de la función (Supabase -> Edge Functions -> Secrets):
+//    WA_VERIFY_TOKEN     texto inventado por nosotros, el mismo que se carga en Meta
+//    WA_APP_SECRET       clave secreta de la app (Meta -> Configuración de la app -> Básica)
+//    WA_TOKEN            token de acceso (temporal de 24 h para probar; después, el del usuario del sistema)
+//    WA_GRAPH_VERSION    versión de la API que muestra el ejemplo de Meta (por ejemplo "vNN.0")
+//    WA_PHONE_NUMBER_ID  opcional: si está, se ignoran los avisos de otros números
+//    WA_ECO              opcional: "1" para contestar solo "Recibido" en vez del guion
+//    WA_CATALOGO_URL     opcional: link al PDF del catálogo; si no está, se usa el de GUION.md (Storage, bucket "bot")
+//  Textos del guion: GUION.md, publicado en Storage (bucket público "bot", archivo guion.md).
+//  "Verify JWT" va APAGADO: Meta no manda un JWT de Supabase; la firma lo reemplaza.
+//
+//  La lógica está exportada para probarla en la PC con `npm test` (sin Deno).
+// =====================================================================
+
+export const TEXTO_ECO = "Recibido. Esto es una prueba del bot de Cindy Mayorista.";
+
+export type MensajeWA = {
+  wamid: string;
+  telefono: string;
+  nombre: string;
+  direccion: "entrante" | "saliente";
+  tipo: string;
+  texto: string | null;
+  opcion_id: string | null;
+  media_id: string | null;
+  media_tipo: string | null;
+  enviado_en: string;
+  numero_negocio: string | null;
+  crudo: unknown;
+};
+export type EstadoWA = { wamid: string; estado: string; en: string; telefono: string | null; errores: unknown };
+export type Config = {
+  verifyToken: string;
+  appSecret: string;
+  token: string;
+  version: string;
+  phoneNumberId: string;
+  eco: boolean;
+  catalogoUrl: string;
+  supabaseUrl: string;
+};
+export type Deps = {
+  guardar: (mensajes: MensajeWA[], estados: EstadoWA[]) => Promise<string[]>;
+  pedir?: typeof fetch;
+  leerChat?: (telefono: string) => Promise<EstadoChat>;
+  guardarChat?: (telefono: string, chat: EstadoChat) => Promise<void>;
+  leerGuion?: () => Promise<string | null>;
+  log?: (...datos: unknown[]) => void;
+};
+
+// deno-lint-ignore no-explicit-any
+type Obj = Record<string, any>;
+const esObj = (v: unknown): v is Obj => !!v && typeof v === "object" && !Array.isArray(v);
+const lista = (v: unknown): Obj[] => (Array.isArray(v) ? v.filter(esObj) : []);
+const txt = (v: unknown): string | null => (typeof v === "string" && v !== "" ? v : null);
+
+// WhatsApp manda la hora como segundos desde 1970, en texto
+export function horaWA(v: unknown): string {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? new Date(n * 1000).toISOString() : new Date().toISOString();
+}
+
+export function leerConfig(get: (nombre: string) => string | undefined): Config {
+  const g = (n: string) => (get(n) ?? "").trim();
+  return {
+    verifyToken: g("WA_VERIFY_TOKEN"),
+    appSecret: g("WA_APP_SECRET"),
+    token: g("WA_TOKEN"),
+    version: g("WA_GRAPH_VERSION"),
+    phoneNumberId: g("WA_PHONE_NUMBER_ID"),
+    eco: g("WA_ECO") === "1",
+    catalogoUrl: g("WA_CATALOGO_URL"),
+    supabaseUrl: g("SUPABASE_URL"),
+  };
+}
+
+const respuesta = (cuerpo: string, status = 200) =>
+  new Response(cuerpo, { status, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+
+// ---------- GET: verificación de la URL ----------
+export function verificarSuscripcion(url: URL, verifyToken: string): Response {
+  const modo = url.searchParams.get("hub.mode");
+  const token = url.searchParams.get("hub.verify_token");
+  const desafio = url.searchParams.get("hub.challenge") ?? "";
+  if (verifyToken && modo === "subscribe" && token === verifyToken) return respuesta(desafio);
+  return respuesta("Token de verificación incorrecto", 403);
+}
+
+// ---------- POST: firma ----------
+const aHex = (b: ArrayBuffer) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, "0")).join("");
+
+export async function firmaValida(cuerpo: string, cabecera: string | null, secreto: string): Promise<boolean> {
+  if (!secreto || !cabecera || !cabecera.startsWith("sha256=")) return false;
+  const recibida = cabecera.slice(7).trim().toLowerCase();
+  const enc = new TextEncoder();
+  const clave = await crypto.subtle.importKey("raw", enc.encode(secreto), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const esperada = aHex(await crypto.subtle.sign("HMAC", clave, enc.encode(cuerpo)));
+  if (recibida.length !== esperada.length) return false;
+  let dif = 0;
+  for (let i = 0; i < esperada.length; i++) dif |= esperada.charCodeAt(i) ^ recibida.charCodeAt(i);
+  return dif === 0;
+}
+
+// ---------- POST: qué trajo el aviso ----------
+const ARCHIVOS = ["image", "document", "audio", "video", "sticker"];
+
+function leerMensaje(msg: Obj, nombres: Map<string, string>, numero: string | null): MensajeWA | null {
+  const wamid = txt(msg.id), telefono = txt(msg.from);
+  if (!wamid || !telefono) return null;
+  const tipo = txt(msg.type) ?? "desconocido";
+  let texto: string | null = null, opcion: string | null = null, mediaId: string | null = null, mediaTipo: string | null = null;
+  if (tipo === "text") {
+    texto = txt(msg.text?.body);
+  } else if (tipo === "interactive") {
+    const r = esObj(msg.interactive?.button_reply) ? msg.interactive.button_reply
+      : esObj(msg.interactive?.list_reply) ? msg.interactive.list_reply : null;
+    if (r) { texto = txt(r.title); opcion = txt(r.id); }
+  } else if (tipo === "button") {
+    // respuesta rápida de una plantilla
+    texto = txt(msg.button?.text); opcion = txt(msg.button?.payload);
+  } else if (ARCHIVOS.includes(tipo)) {
+    const a = esObj(msg[tipo]) ? msg[tipo] : {};
+    mediaId = txt(a.id); mediaTipo = txt(a.mime_type);
+    texto = txt(a.caption) ?? txt(a.filename);
+  }
+  return {
+    wamid, telefono, nombre: nombres.get(telefono) ?? "", direccion: "entrante", tipo, texto,
+    opcion_id: opcion, media_id: mediaId, media_tipo: mediaTipo, enviado_en: horaWA(msg.timestamp),
+    numero_negocio: numero, crudo: msg,
+  };
+}
+
+export function extraerEventos(payload: unknown, soloNumero = ""): { mensajes: MensajeWA[]; estados: EstadoWA[] } {
+  const mensajes: MensajeWA[] = [], estados: EstadoWA[] = [];
+  if (!esObj(payload) || payload.object !== "whatsapp_business_account") return { mensajes, estados };
+  for (const entrada of lista(payload.entry)) {
+    for (const cambio of lista(entrada.changes)) {
+      if (cambio.field !== "messages" || !esObj(cambio.value)) continue;
+      const v = cambio.value;
+      const numero = txt(v.metadata?.phone_number_id);
+      if (soloNumero && numero !== soloNumero) continue;
+      const nombres = new Map<string, string>();
+      for (const c of lista(v.contacts)) {
+        const id = txt(c.wa_id), nom = txt(c.profile?.name);
+        if (id && nom) nombres.set(id, nom);
+      }
+      for (const msg of lista(v.messages)) {
+        const m = leerMensaje(msg, nombres, numero);
+        if (m) mensajes.push(m);
+      }
+      for (const s of lista(v.statuses)) {
+        const wamid = txt(s.id), estado = txt(s.status);
+        if (!wamid || !estado) continue;
+        estados.push({ wamid, estado, en: horaWA(s.timestamp), telefono: txt(s.recipient_id), errores: s.errors ?? null });
+      }
+    }
+  }
+  return { mensajes, estados };
+}
+
+// ---------- Envío ----------
+// Lo que el bot manda. Límites de WhatsApp: botones hasta 3 (título de 20 caracteres),
+// listas hasta 10 filas (título de 24), botón de la lista de 20, cuerpo de 1024.
+export type Opcion = { id: string; titulo: string };
+export type Salida =
+  | { tipo: "texto"; cuerpo: string }
+  | { tipo: "botones"; cuerpo: string; opciones: Opcion[] }
+  | { tipo: "lista"; cuerpo: string; boton: string; opciones: Opcion[] }
+  | { tipo: "documento"; link: string; nombre: string; pie?: string };
+
+export function armarMensaje(para: string, s: Salida): Obj {
+  const base = { messaging_product: "whatsapp", recipient_type: "individual", to: para };
+  if (s.tipo === "texto") return { ...base, type: "text", text: { body: s.cuerpo, preview_url: false } };
+  if (s.tipo === "botones") {
+    return { ...base, type: "interactive", interactive: { type: "button", body: { text: s.cuerpo },
+      action: { buttons: s.opciones.map((o) => ({ type: "reply", reply: { id: o.id, title: o.titulo } })) } } };
+  }
+  if (s.tipo === "lista") {
+    return { ...base, type: "interactive", interactive: { type: "list", body: { text: s.cuerpo },
+      action: { button: s.boton, sections: [{ title: "Opciones", rows: s.opciones.map((o) => ({ id: o.id, title: o.titulo })) }] } } };
+  }
+  return { ...base, type: "document", document: { link: s.link, filename: s.nombre, ...(s.pie ? { caption: s.pie } : {}) } };
+}
+
+export function armarTexto(para: string, cuerpo: string): Obj {
+  return armarMensaje(para, { tipo: "texto", cuerpo });
+}
+
+// Texto que queda guardado en la base para cada mensaje del bot
+export const textoSalida = (s: Salida): string =>
+  s.tipo === "documento" ? `[documento] ${s.nombre}` : s.tipo === "texto" ? s.cuerpo
+  : s.cuerpo + "\n" + s.opciones.map((o) => "· " + o.titulo).join("\n");
+
+type CfgEnvio = { token: string; version: string; phoneNumberId: string };
+
+export async function enviarMensaje(cfg: CfgEnvio, para: string, s: Salida, pedir: typeof fetch = fetch): Promise<string | null> {
+  if (!/^v\d+\.\d+$/.test(cfg.version)) throw new Error("WA_GRAPH_VERSION tiene que tener la forma vNN.0");
+  if (!cfg.token) throw new Error("Falta el secreto WA_TOKEN");
+  if (!cfg.phoneNumberId) throw new Error("Falta el phone_number_id del número que envía");
+  const r = await pedir(`https://graph.facebook.com/${cfg.version}/${cfg.phoneNumberId}/messages`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${cfg.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify(armarMensaje(para, s)),
+  });
+  const j: Obj = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(`Meta respondió ${r.status}: ${j?.error?.message ?? "sin detalle"}`);
+  return txt(j?.messages?.[0]?.id);
+}
+
+export function enviarTexto(cfg: CfgEnvio, para: string, cuerpo: string, pedir: typeof fetch = fetch): Promise<string | null> {
+  return enviarMensaje(cfg, para, { tipo: "texto", cuerpo }, pedir);
+}
+
+// Celulares argentinos: WhatsApp los manda como 549 + característica + número, pero la lista de
+// destinatarios del número de prueba de Meta los guarda como 54 + característica + 15 + número.
+// Si Meta rechaza con #131030 ("not in allowed list"), se prueba con ese formato. La característica
+// puede tener 2, 3 o 4 dígitos, así que se arman las tres variantes (primero la de 3, la más común).
+export function variantesAR(tel: string): string[] {
+  const m = /^549(\d{10})$/.exec(tel);
+  if (!m) return [];
+  const resto = m[1];
+  return [3, 2, 4].map((n) => "54" + resto.slice(0, n) + "15" + resto.slice(n));
+}
+
+// Devuelve el id del mensaje y el número que funcionó (para no volver a probar variantes en la misma charla)
+async function enviarConReintento(cfg: CfgEnvio, para: string, s: Salida, pedir?: typeof fetch): Promise<{ id: string | null; para: string }> {
+  try {
+    return { id: await enviarMensaje(cfg, para, s, pedir), para };
+  } catch (e) {
+    const msj = e instanceof Error ? e.message : String(e);
+    const variantes = msj.includes("131030") ? variantesAR(para) : [];
+    if (!variantes.length) throw e;
+    let ultimo: unknown = e;
+    for (const v of variantes) {
+      try { return { id: await enviarMensaje(cfg, v, s, pedir), para: v }; } catch (e2) { ultimo = e2; }
+    }
+    throw ultimo;
+  }
+}
+
+// ---------- Guion (textos editables en GUION.md) ----------
+// El orden de los pasos y la lógica están en el código; los textos y los nombres de las opciones salen
+// de GUION.md. La función lee la versión publicada en Supabase Storage (bucket "bot", guion.md) y, si no
+// está o tiene errores, usa la copia de abajo (GUION_BASE), que se actualiza con `npm run guion`.
+
+// Opciones de cada pregunta: el id es fijo (lo usa la lógica); el texto sale del guion, en el mismo orden
+export const IDS: Record<string, string[]> = {
+  "para quien": ["pq_empresa", "pq_revender", "pq_mi"],
+  "ocasion": ["oc_empleados", "oc_clientes", "oc_evento", "oc_fin_anio", "oc_otra"],
+  "productos": ["pr_valijas", "pr_mochilas", "pr_termicos", "pr_accesorios", "pr_gorros", "pr_no_se"],
+  "algo mas": ["ex_no"],
+  "cantidad": ["ca_20", "ca_50", "ca_200", "ca_1000", "ca_mas"],
+  "fecha": ["fe_mes", "fe_1_2", "fe_sin"],
+  "logo": ["lo_ahora", "lo_despues", "lo_no"],
+};
+const LISTAS = new Set(["ocasion", "productos", "cantidad"]); // el resto son botones
+
+// Todas las secciones que tiene que tener el guion (título sin tildes ni mayúsculas)
+const SECCIONES = [
+  "saludo", "para quien", "respuesta para revender", "respuesta para mi", "empresa", "ciudad", "ocasion",
+  "catalogo", "productos", "algo mas", "cantidad", "fecha", "logo", "logo: esperando el archivo",
+  "logo: recibido", "logo: lo manda despues", "logo: no tiene", "logo: todavia no llego", "condiciones",
+  "pase al equipo", "pase al equipo fuera de horario", "pase por pedido de asesor", "pase porque no entiende",
+  "espera en horario", "espera fuera de horario", "no entendi un texto", "no entendi una opcion",
+];
+
+export type Guion = {
+  textos: Record<string, string>;
+  opciones: Record<string, Opcion[]>;
+  catalogo: string;          // nombre de archivo en Storage, link completo o vacío
+  nombreCatalogo: string;
+  horario: { desde: number; hasta: number; texto: string }; // minutos desde las 0:00
+  palabrasAsesor: string[];
+  textoAnuncio: string;
+  botonLista: string;
+};
+
+const sinTildes = (s: string) => s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/\s+/g, " ").trim();
+
+export function leerGuion(md: string): { guion: Guion | null; errores: string[] } {
+  const errores: string[] = [];
+  const secciones = new Map<string, string[]>();
+  let actual: string | null = null;
+  for (const linea of md.replace(/\r/g, "").split("\n")) {
+    if (/^##\s+/.test(linea)) { actual = sinTildes(linea.replace(/^##\s+/, "")); secciones.set(actual, []); continue; }
+    if (/^#\s/.test(linea) || /^\s*>/.test(linea) || actual === null) continue;
+    secciones.get(actual)!.push(linea);
+  }
+  const cuerpo = (k: string) => (secciones.get(k) ?? []).filter((l) => !/^\s*-\s/.test(l)).join("\n").trim();
+  const items = (k: string) => (secciones.get(k) ?? []).filter((l) => /^\s*-\s/.test(l)).map((l) => l.replace(/^\s*-\s+/, "").trim());
+
+  // Configuración: "- Clave: valor"
+  const cfg = new Map<string, string>();
+  for (const it of items("configuracion")) {
+    const i = it.indexOf(":");
+    if (i > 0) cfg.set(sinTildes(it.slice(0, i)), it.slice(i + 1).trim());
+  }
+  const horario = (cfg.get("horario de atencion") ?? "09:00 a 16:50");
+  const h = /^(\d{1,2}):(\d{2})\s*a\s*(\d{1,2}):(\d{2})$/.exec(horario);
+  if (!h) errores.push(`Configuración: "Horario de atención" tiene que ser como 09:00 a 16:50 (dice "${horario}")`);
+  const palabras = (cfg.get("palabras para pedir una persona") ?? "asesor").split(",").map((p) => sinTildes(p)).filter(Boolean);
+  const botonLista = cfg.get("boton de las listas") ?? "Ver opciones";
+  if (botonLista.length > 20) errores.push(`Configuración: "Botón de las listas" tiene más de 20 caracteres`);
+
+  const textos: Record<string, string> = {};
+  const opciones: Record<string, Opcion[]> = {};
+  for (const k of SECCIONES) {
+    if (!secciones.has(k)) { errores.push(`Falta la sección "## ${k}"`); continue; }
+    const t = cuerpo(k);
+    if (!t) errores.push(`La sección "${k}" no tiene texto`);
+    if (t.length > 1024) errores.push(`La sección "${k}" tiene más de 1.024 caracteres`);
+    textos[k] = t;
+    if (IDS[k]) {
+      const its = items(k);
+      if (its.length !== IDS[k].length) errores.push(`"${k}" tiene que tener ${IDS[k].length} opciones (tiene ${its.length})`);
+      const max = LISTAS.has(k) ? 24 : 20;
+      for (const t2 of its) if (t2.length > max) errores.push(`"${k}": la opción "${t2}" tiene más de ${max} caracteres`);
+      const vistos = new Set(its.map(sinTildes));
+      if (vistos.size !== its.length) errores.push(`"${k}": hay opciones repetidas`);
+      opciones[k] = IDS[k].map((id, i) => ({ id, titulo: its[i] ?? "" }));
+    }
+  }
+  if (errores.length) return { guion: null, errores };
+  return {
+    guion: {
+      textos, opciones,
+      catalogo: cfg.get("catalogo") ?? "",
+      nombreCatalogo: cfg.get("nombre del catalogo") || "Catálogo.pdf",
+      horario: { desde: Number(h![1]) * 60 + Number(h![2]), hasta: Number(h![3]) * 60 + Number(h![4]), texto: `${Number(h![1])}:${h![2]} a ${Number(h![3])}:${h![4]}` },
+      palabrasAsesor: palabras,
+      textoAnuncio: sinTildes(cfg.get("texto del anuncio") ?? ""),
+      botonLista,
+    },
+    errores,
+  };
+}
+
+// ---------- Motor de conversación ----------
+// Función pura: recibe el estado del chat, el mensaje del cliente y el guion; devuelve el estado nuevo y lo
+// que hay que mandar. No toca la base ni WhatsApp, así se prueba entera en la PC.
+export type EstadoChat = { paso: string | null; datos: Obj; estado: "bot" | "humano" | "cerrado" };
+export type Entrada = { tipo: string; texto: string | null; opcion_id: string | null; media_id: string | null; media_tipo: string | null };
+export type Resultado = EstadoChat & { salidas: Salida[]; evento: null | "derivado" | "parcial" | "mayorista" | "particular" };
+
+// Horario de atención: lunes a viernes, hora de Buenos Aires (UTC-3, sin horario de verano)
+export function enHorario(ahora: Date, desde = 9 * 60, hasta = 16 * 60 + 50): boolean {
+  const ba = new Date(ahora.getTime() - 3 * 3600e3);
+  const dia = ba.getUTCDay(), min = ba.getUTCHours() * 60 + ba.getUTCMinutes();
+  return dia >= 1 && dia <= 5 && min >= desde && min <= hasta;
+}
+
+export function armarFicha(d: Obj, telefono: string): string {
+  const v = (x: unknown) => (x == null || x === "" ? "—" : String(x));
+  return [
+    "🎁 PERSONALIZADOS — nueva consulta",
+    `Nombre: ${v(d.nombre)} · Tel: +${telefono}`,
+    `Empresa: ${v(d.empresa)} · ${v(d.ciudad)}`,
+    `Ocasión: ${v(d.ocasion)}`,
+    `Productos: ${v(d.productos)}${d.productos_extra ? " + " + d.productos_extra : ""}`,
+    `Cantidad: ${v(d.cantidad)} · Para: ${v(d.fecha)}`,
+    `Logo: ${v(d.logo)}`,
+    `Origen: ${d.origen === "anuncio" ? "Anuncio personalizados" : "Mensaje directo"}`,
+  ].join("\n");
+}
+
+// Link del catálogo: nombre de archivo → URL pública del bucket "bot" de Supabase Storage
+export function linkCatalogo(g: Guion, supabaseUrl = "", override = ""): string {
+  if (override) return override;
+  if (!g.catalogo) return "";
+  if (/^https?:\/\//i.test(g.catalogo)) return g.catalogo;
+  return supabaseUrl ? `${supabaseUrl.replace(/\/$/, "")}/storage/v1/object/public/bot/${encodeURIComponent(g.catalogo)}` : "";
+}
+
+export function avanzar(chat: EstadoChat, e: Entrada, ahora: Date, g: Guion, catalogoUrl = ""): Resultado {
+  const d: Obj = { ...(chat.datos ?? {}) };
+  const out: Salida[] = [];
+  const res = (paso: string | null, estado: EstadoChat["estado"], evento: Resultado["evento"] = null): Resultado =>
+    ({ paso, datos: d, estado, salidas: out, evento });
+  const texto = e.texto?.trim() ?? "";
+  const abierto = enHorario(ahora, g.horario.desde, g.horario.hasta);
+
+  // Reemplaza {nombre}, {espera} y {horario}; si no hay nombre, borra también la coma de antes
+  const t = (k: string): string => {
+    let s = g.textos[k] ?? "";
+    s = s.replace(/\{espera\}/g, abierto ? g.textos["espera en horario"] : g.textos["espera fuera de horario"]);
+    s = s.replace(/\{horario\}/g, g.horario.texto);
+    const n = d.nombre ? String(d.nombre) : "";
+    s = s.replace(/\{nombre\}/g, n);
+    if (!n) s = s.replace(/,\s*([!?.,])/g, "$1").replace(/\s+([!?.,])/g, "$1").replace(/\s{2,}/g, " ");
+    return s.trim();
+  };
+  const msg = (k: string): Salida => ({ tipo: "texto", cuerpo: t(k) });
+  const pregunta = (k: string): Salida => LISTAS.has(k)
+    ? { tipo: "lista", cuerpo: t(k), boton: g.botonLista, opciones: g.opciones[k] }
+    : { tipo: "botones", cuerpo: t(k), opciones: g.opciones[k] };
+  const elegida = (k: string): Opcion | null => {
+    const ops = g.opciones[k];
+    if (e.opcion_id) { const o = ops.find((x) => x.id === e.opcion_id); if (o) return o; }
+    if (texto) { const s = sinTildes(texto); return ops.find((x) => sinTildes(x.titulo) === s) ?? null; }
+    return null;
+  };
+  const reiniciar = (): Resultado => {
+    for (const k of Object.keys(d)) delete d[k];
+    d.origen = g.textoAnuncio && sinTildes(texto).includes(g.textoAnuncio) ? "anuncio" : "directo";
+    out.push(msg("saludo"));
+    return res("nombre", "bot");
+  };
+
+  // Una persona ya tomó la charla: el bot no se mete
+  if (chat.estado === "humano") return res(chat.paso, "humano");
+  // Arranque (chat nuevo, o cerrado que vuelve a escribir)
+  if (!chat.paso || chat.estado === "cerrado") return reiniciar();
+
+  // Pide una persona en cualquier paso
+  if (texto && g.palabrasAsesor.some((p) => sinTildes(texto).includes(p))) {
+    out.push(msg("pase por pedido de asesor"));
+    return res("derivado", "humano", "parcial");
+  }
+
+  // No entendió: a la segunda seguida, pasa a una persona
+  const noEntiendo = (aviso: Salida[]): Resultado => {
+    d.intentos = (Number(d.intentos) || 0) + 1;
+    if (d.intentos >= 2) { d.intentos = 0; out.push(msg("pase porque no entiende")); return res("derivado", "humano", "parcial"); }
+    out.push(...aviso);
+    return res(chat.paso, "bot");
+  };
+  const repreguntar = (k: string) => noEntiendo([msg("no entendi una opcion"), pregunta(k)]);
+  const esTexto = e.tipo === "text" && texto !== "";
+  const pedirTexto = () => noEntiendo([msg("no entendi un texto")]);
+  const ok = (): void => { d.intentos = 0; };
+
+  // Cierre: condiciones y pase al equipo
+  const derivar = (): Resultado => {
+    out.push(msg("condiciones"));
+    out.push(msg(abierto ? "pase al equipo" : "pase al equipo fuera de horario"));
+    return res("derivado", "humano", "derivado");
+  };
+  const recibirLogo = (): Resultado => {
+    ok(); d.logo = "Recibido (" + (e.media_tipo ?? "archivo") + ")"; d.logo_media_id = e.media_id;
+    out.push(msg("logo: recibido"));
+    return derivar();
+  };
+
+  switch (chat.paso) {
+    case "nombre": {
+      if (!esTexto) return pedirTexto();
+      ok(); d.nombre = texto.slice(0, 60);
+      out.push(pregunta("para quien"));
+      return res("para_quien", "bot");
+    }
+    case "para_quien": {
+      const o = elegida("para quien");
+      if (!o) return repreguntar("para quien");
+      ok(); d.para = o.titulo;
+      if (o.id === "pq_revender") { out.push(msg("respuesta para revender")); return res("derivado", "humano", "mayorista"); }
+      if (o.id === "pq_mi") { out.push(msg("respuesta para mi")); d.etiqueta = "particular"; return res("fin", "cerrado", "particular"); }
+      out.push(msg("empresa"));
+      return res("empresa", "bot");
+    }
+    case "empresa": {
+      if (!esTexto) return pedirTexto();
+      ok(); d.empresa = texto.slice(0, 200);
+      out.push(msg("ciudad"));
+      return res("ciudad", "bot");
+    }
+    case "ciudad": {
+      if (!esTexto) return pedirTexto();
+      ok(); d.ciudad = texto.slice(0, 100);
+      out.push(pregunta("ocasion"));
+      return res("ocasion", "bot");
+    }
+    case "ocasion": {
+      const o = elegida("ocasion");
+      if (!o) return repreguntar("ocasion");
+      ok(); d.ocasion = o.titulo;
+      out.push(msg("catalogo"));
+      if (catalogoUrl) out.push({ tipo: "documento", link: catalogoUrl, nombre: g.nombreCatalogo });
+      out.push(pregunta("productos"));
+      return res("productos", "bot");
+    }
+    case "productos": {
+      const o = elegida("productos");
+      if (!o) return repreguntar("productos");
+      ok(); d.productos = o.titulo;
+      out.push(pregunta("algo mas"));
+      return res("productos_extra", "bot");
+    }
+    case "productos_extra": {
+      const o = elegida("algo mas");
+      if (!o) {
+        if (!esTexto) return repreguntar("algo mas");
+        d.productos_extra = texto.slice(0, 300);
+      }
+      ok();
+      out.push(pregunta("cantidad"));
+      return res("cantidad", "bot");
+    }
+    case "cantidad": {
+      const o = elegida("cantidad");
+      if (!o) return repreguntar("cantidad");
+      ok(); d.cantidad = o.titulo; d.cantidad_id = o.id;
+      out.push(pregunta("fecha"));
+      return res("fecha", "bot");
+    }
+    case "fecha": {
+      const o = elegida("fecha");
+      if (!o) return repreguntar("fecha");
+      ok(); d.fecha = o.titulo; d.fecha_id = o.id;
+      out.push(pregunta("logo"));
+      return res("logo", "bot");
+    }
+    case "logo": {
+      if (e.media_id) return recibirLogo();
+      const o = elegida("logo");
+      if (!o) return repreguntar("logo");
+      ok();
+      if (o.id === "lo_ahora") { out.push(msg("logo: esperando el archivo")); return res("logo_espera", "bot"); }
+      d.logo = o.id === "lo_despues" ? "Lo manda después" : "No tiene logo";
+      out.push(msg(o.id === "lo_despues" ? "logo: lo manda despues" : "logo: no tiene"));
+      return derivar();
+    }
+    case "logo_espera": {
+      if (e.media_id) return recibirLogo();
+      d.intentos = (Number(d.intentos) || 0) + 1;
+      if (d.intentos >= 2) { d.intentos = 0; d.logo = "Quedó en mandarlo"; out.push(msg("logo: lo manda despues")); return derivar(); }
+      out.push(msg("logo: todavia no llego"));
+      return res("logo_espera", "bot");
+    }
+    default:
+      return reiniciar();
+  }
+}
+
+// ---------- Guion en uso: el publicado en Storage, o la copia de abajo ----------
+let guionCache: { hasta: number; guion: Guion } | null = null;
+export async function guionActual(leer: (() => Promise<string | null>) | undefined, log: (...d: unknown[]) => void, ahora = Date.now()): Promise<Guion> {
+  if (guionCache && guionCache.hasta > ahora) return guionCache.guion;
+  let g = leerGuion(GUION_BASE).guion as Guion;
+  if (leer) {
+    try {
+      const md = await leer();
+      if (md) {
+        const r = leerGuion(md);
+        if (r.guion) g = r.guion;
+        else log("guion.md publicado tiene errores, uso la copia interna:", r.errores.join(" | "));
+      }
+    } catch (e) {
+      log("no se pudo leer guion.md, uso la copia interna:", e instanceof Error ? e.message : String(e));
+    }
+  }
+  guionCache = { hasta: ahora + 60_000, guion: g };
+  return g;
+}
+export function olvidarGuion() { guionCache = null; }
+
+// ---------- Todo el pedido ----------
+export async function manejar(req: Request, cfg: Config, deps: Deps): Promise<Response> {
+  const log = deps.log ?? (() => {});
+  if (req.method === "GET") return verificarSuscripcion(new URL(req.url), cfg.verifyToken);
+  if (req.method !== "POST") return respuesta("Método no permitido", 405);
+  if (!cfg.appSecret) return respuesta("Falta el secreto WA_APP_SECRET", 500);
+
+  const cuerpo = await req.text();
+  if (!(await firmaValida(cuerpo, req.headers.get("x-hub-signature-256"), cfg.appSecret))) {
+    log("firma inválida: aviso descartado");
+    return respuesta("Firma inválida", 401);
+  }
+  let payload: unknown;
+  try { payload = JSON.parse(cuerpo); } catch { return respuesta("JSON inválido", 400); }
+
+  const { mensajes, estados } = extraerEventos(payload, cfg.phoneNumberId);
+  if (!mensajes.length && !estados.length) return respuesta("ok");
+
+  let nuevos: string[];
+  try {
+    nuevos = await deps.guardar(mensajes, estados);
+  } catch (e) {
+    log("no se pudo guardar:", e instanceof Error ? e.message : String(e));
+    return respuesta("No se pudo guardar", 500); // Meta reintenta; los duplicados se descartan
+  }
+  log(`guardado: ${mensajes.length} mensajes (${nuevos.length} nuevos), ${estados.length} estados`);
+
+  // Manda una lista de mensajes en orden y los guarda como salientes
+  const enviar = async (m: MensajeWA, salidas: Salida[]) => {
+    const numero = m.numero_negocio ?? cfg.phoneNumberId;
+    let para = m.telefono;
+    for (const s of salidas) {
+      const r = await enviarConReintento({ ...cfg, phoneNumberId: numero }, para, s, deps.pedir);
+      para = r.para;
+      if (r.id) {
+        await deps.guardar([{
+          wamid: r.id, telefono: m.telefono, nombre: "", direccion: "saliente", tipo: s.tipo === "texto" ? "text" : s.tipo === "documento" ? "document" : "interactive",
+          texto: textoSalida(s), opcion_id: null, media_id: null, media_tipo: null, enviado_en: new Date().toISOString(),
+          numero_negocio: numero, crudo: {},
+        }], []);
+      }
+    }
+  };
+
+  for (const m of mensajes) {
+    if (m.direccion !== "entrante" || !nuevos.includes(m.wamid)) continue;
+    try {
+      if (cfg.eco || !deps.leerChat || !deps.guardarChat) {
+        if (cfg.eco) await enviar(m, [{ tipo: "texto", cuerpo: TEXTO_ECO }]);
+        continue;
+      }
+      const g = await guionActual(deps.leerGuion, log);
+      const chat = await deps.leerChat(m.telefono);
+      const r = avanzar(chat, m, new Date(), g, linkCatalogo(g, cfg.supabaseUrl, cfg.catalogoUrl));
+      if (r.evento === "derivado" || r.evento === "parcial" || r.evento === "mayorista") { r.datos.ficha = armarFicha(r.datos, m.telefono); r.datos.motivo = r.evento; }
+      await deps.guardarChat(m.telefono, { paso: r.paso, datos: r.datos, estado: r.estado });
+      if (r.evento) log(`chat ${m.telefono.slice(-4)}: ${r.evento}`);
+      await enviar(m, r.salidas);
+    } catch (e) {
+      log("no se pudo contestar:", e instanceof Error ? e.message : String(e));
+    }
+  }
+  return respuesta("ok");
+}
+
+// ---------- Servidor (solo en Supabase; en la PC se importan las funciones de arriba para probarlas) ----------
+// deno-lint-ignore no-explicit-any
+const D = (globalThis as any).Deno;
+if (D && D.serve) {
+  // deno-lint-ignore no-explicit-any
+  let cliente: any = null;
+  const base = async () => {
+    if (cliente) return cliente;
+    const { createClient } = await import("jsr:@supabase/supabase-js@2");
+    const url = D.env.get("SUPABASE_URL");
+    const service = D.env.get("SUPABASE_SERVICE_ROLE_KEY") || JSON.parse(D.env.get("SUPABASE_SECRET_KEYS") ?? "{}").default;
+    if (!service) throw new Error("La función no tiene la clave de servicio configurada");
+    cliente = createClient(url, service, { auth: { persistSession: false } });
+    return cliente;
+  };
+  D.serve((req: Request) =>
+    manejar(req, leerConfig((n) => D.env.get(n)), {
+      guardar: async (mensajes, estados) => {
+        const { data, error } = await (await base()).rpc("wa_guardar_eventos", { p_mensajes: mensajes, p_estados: estados });
+        if (error) throw new Error(error.message);
+        return Array.isArray(data) ? data : [];
+      },
+      leerChat: async (telefono) => {
+        const { data, error } = await (await base()).from("wa_chats").select("paso, datos, estado").eq("telefono", telefono).maybeSingle();
+        if (error) throw new Error(error.message);
+        return { paso: data?.paso ?? null, datos: data?.datos ?? {}, estado: data?.estado ?? "bot" };
+      },
+      guardarChat: async (telefono, chat) => {
+        const { error } = await (await base()).from("wa_chats")
+          .update({ paso: chat.paso, datos: chat.datos, estado: chat.estado, actualizado_en: new Date().toISOString() }).eq("telefono", telefono);
+        if (error) throw new Error(error.message);
+      },
+      leerGuion: async () => {
+        const url = D.env.get("SUPABASE_URL");
+        const r = await fetch(`${url}/storage/v1/object/public/bot/guion.md`, { headers: { "Cache-Control": "no-cache" } });
+        if (r.status === 404 || r.status === 400) return null;
+        if (!r.ok) throw new Error("Storage respondió " + r.status);
+        return await r.text();
+      },
+      log: (...datos) => console.log("[whatsapp-webhook]", ...datos),
+    })
+  );
+}
+
+// ---------- Copia interna del guion (la genera `npm run guion` a partir de GUION.md; no editar a mano) ----------
+// GUION_BASE_INICIO
+const GUION_BASE = "# Guion del bot de personalizados\n\n> **Cómo editar este archivo**\n> - Cambiá los textos que están debajo de cada título. **No cambies los títulos** (las líneas que empiezan con `##`): el bot los usa para saber qué texto es cada uno.\n> - Las líneas que empiezan con `- ` son las **opciones** (botones o listas). Podés cambiarles el texto, pero **no agregar ni quitar** opciones.\n> - Largo máximo: botones **20 caracteres**, opciones de lista **24**, cada mensaje **1.024**.\n> - `{nombre}` se reemplaza por el nombre del cliente. Si todavía no lo dijo, se borra solo (y la coma de antes también).\n> - `{espera}` se reemplaza por \"Espera en horario\" o \"Espera fuera de horario\" según la hora.\n> - Las líneas que empiezan con `>` son notas para quien edita: el bot no las lee.\n> - Antes de publicarlo, corré `npm run guion` para revisar que esté todo bien. Después subilo a Supabase (ver PUESTA-EN-MARCHA.md).\n\n## Configuración\n- Catálogo: catalogo.pdf\n- Nombre del catálogo: Catálogo de personalizados.pdf\n- Horario de atención: 09:00 a 16:50\n- Palabras para pedir una persona: asesor, hablar con alguien, una persona, humano, vendedor\n- Texto del anuncio: quiero info de productos personalizados\n- Botón de las listas: Ver opciones\n\n> Catálogo: si es un nombre de archivo, se busca en Supabase Storage (carpeta \"bot\"). También puede ser un link completo (https://...). Si se deja vacío, el bot no manda PDF.\n> Horario de atención: de lunes a viernes, hora de Buenos Aires.\n\n## Saludo\n¡Hola! 👋 Soy el asistente de Cindy Mayorista. Te ayudo con los productos personalizados con el logo de tu empresa. ¿Cómo te llamás?\n\n## Para quién\n¡Gracias, {nombre}! Para orientarte mejor: ¿para quién son los productos?\n- Para mi empresa\n- Para revender\n- Para mí\n\n## Respuesta para revender\n¡Genial! Para comprar para tu negocio te paso con nuestra atención mayorista.\n\n## Respuesta para mí\n¡Gracias por escribirnos! Por ahora los personalizados los hacemos solo para empresas. Si en algún momento lo necesitás para tu empresa, escribinos y lo vemos 😊\n\n## Empresa\n¿Cómo se llama la empresa y a qué se dedica?\n\n## Ciudad\n¿De qué ciudad nos escribís?\n\n## Ocasión\n¡Buenísimo! ¿Para qué ocasión es el regalo?\n- Regalo a empleados\n- Regalo a clientes\n- Evento o feria\n- Fin de año\n- Otra ocasión\n\n## Catálogo\nTe paso nuestro catálogo de productos personalizables 👇 Son ejemplos de trabajos que ya hicimos: cuando armamos tu propuesta confirmamos qué hay disponible.\n\n## Productos\n¿Qué tipo de producto te interesa más?\n- Valijas y bolsos\n- Mochilas\n- Térmicos y botellas\n- Accesorios de viaje\n- Gorros\n- Todavía no sé\n\n## Algo más\n¿Querés sumar otro tipo de producto o algún modelo puntual del catálogo? Podés escribírmelo.\n- No, sigamos\n\n## Cantidad\n¿Más o menos cuántas unidades necesitás?\n- Hasta 20\n- 21 a 50\n- 51 a 200\n- 201 a 1.000\n- Más de 1.000\n\n## Fecha\n¿Para cuándo lo necesitás?\n- Este mes\n- En 1 o 2 meses\n- Sin fecha fija\n\n## Logo\n¿Tenés el logo de la empresa? Si podés, mandalo por acá (lo ideal es PDF, AI o PNG con fondo transparente).\n- Lo mando ahora\n- Lo mando después\n- No tengo logo\n\n## Logo: esperando el archivo\nDale, mandalo por acá cuando quieras 📎\n\n## Logo: recibido\n¡Recibido! 🙌\n\n## Logo: lo manda después\nDale, se lo podés mandar después a quien te atienda.\n\n## Logo: no tiene\nNo hay problema, lo vemos juntos.\n\n## Logo: todavía no llegó\nEstoy esperando el archivo del logo 📎 Si preferís, mandalo después a quien te atienda.\n\n## Condiciones\nAsí trabajamos los personalizados:\n1️⃣ Elegís los productos\n2️⃣ Nos mandás el logo\n3️⃣ Te mostramos cómo queda antes de producir\n4️⃣ Producimos y te lo enviamos\n\nLos precios son + IVA y te armamos una propuesta a medida según productos y cantidades. Enviamos a todo el país por el transporte que elijas.\n\n## Pase al equipo\n¡Listo, {nombre}! Ya le pasé todo a nuestro equipo de ventas. En breve te escribe una persona para mandarte la propuesta 🧡\n\n## Pase al equipo fuera de horario\n¡Listo, {nombre}! Ya le pasé todo a nuestro equipo. {espera}\n\n## Pase por pedido de asesor\n¡Dale, {nombre}! Te paso con una persona del equipo con lo que ya me contaste. {espera}\n\n## Pase porque no entiende\nDisculpá, {nombre}, te paso con una persona del equipo para seguir. {espera}\n\n## Espera en horario\nEn breve te escribe.\n\n## Espera fuera de horario\nAhora estamos fuera de horario (atendemos de lunes a viernes de {horario}): te escribimos el próximo día hábil a primera hora.\n\n## No entendí un texto\nPerdón, no pude entenderlo. ¿Me lo escribís?\n\n## No entendí una opción\nPerdón, no te entendí. Elegí una de las opciones 👇\n";
+// GUION_BASE_FIN
