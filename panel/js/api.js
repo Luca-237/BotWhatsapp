@@ -86,12 +86,14 @@
       return data;
     },
     // Manda un archivo (imagen, PDF, etc.) al cliente, con un texto opcional al pie
-    async enviarArchivo(telefono, archivo, texto) {
+    // voz = true: se manda como nota de voz de WhatsApp (el archivo tiene que ser Ogg/Opus)
+    async enviarArchivo(telefono, archivo, texto, voz) {
       const token = await window.CuentaCindy.token();
       const fd = new FormData();
       fd.append("accion", "adjunto");
       fd.append("telefono", telefono);
       fd.append("texto", texto || "");
+      if (voz) fd.append("voz", "1");
       fd.append("archivo", archivo, archivo.name || "archivo");
       let r;
       try {
@@ -147,7 +149,7 @@
       function reintentar() {
         if (parado) return;
         clearTimeout(timer);
-        timer = setTimeout(conectar, Math.min(15000, 1000 * Math.pow(2, intentos++)));
+        timer = setTimeout(conectar, intentos === 0 ? (intentos++, 300) : Math.min(15000, 1000 * Math.pow(2, intentos++ - 1)));
       }
       conectar();
       return () => { parado = true; clearTimeout(timer); const c = canal; canal = null; if (c) sb.removeChannel(c); };

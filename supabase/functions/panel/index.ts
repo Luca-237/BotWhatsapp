@@ -125,7 +125,7 @@ export async function manejarPanel(req: Request, d: DepsPanel): Promise<Response
   if ((req.headers.get("Content-Type") ?? "").includes("multipart/form-data")) {
     const fd = await req.formData().catch(() => null);
     if (!fd) return json({ error: "No se pudo leer el archivo" }, 400);
-    body = { accion: fd.get("accion"), telefono: fd.get("telefono"), texto: fd.get("texto") ?? "" };
+    body = { accion: fd.get("accion"), telefono: fd.get("telefono"), texto: fd.get("texto") ?? "", voz: fd.get("voz") === "1" };
     const a = fd.get("archivo");
     archivo = a && typeof a !== "string" ? (a as File) : null;
   } else body = await req.json().catch(() => ({}));
@@ -177,23 +177,28 @@ export async function manejarPanel(req: Request, d: DepsPanel): Promise<Response
     const ok = await puedeEscribir(telefono);
     if ("error" in ok) return ok.error;
     const mime = archivo.type.split(";")[0].trim().toLowerCase();
+    // Nota de voz: WhatsApp la muestra como grabada en el momento solo si es Ogg/Opus y va con "voice": true
+    const voz = body.voz === true;
+    if (voz && mime !== "audio/ogg") return json({ error: "La nota de voz tiene que ser Ogg/Opus" }, 400);
     let mediaId: string, wamid: string | null;
     try {
       mediaId = await subirArchivo(d, ok.numero, archivo, nombre, mime);
       wamid = await enviarMensaje(d, ok.numero, telefono, () => {
         const m: Obj = { id: mediaId };
         if (pie && t.tipo !== "audio") m.caption = pie;
+        if (voz) m.voice = true;
         if (t.tipo === "document") m.filename = nombre;
         return { type: t.tipo, [t.tipo]: m };
       });
     } catch (e) { return json({ error: e instanceof Error ? e.message : String(e) }, 502); }
     if (wamid) {
       await d.guardarSaliente({
-        wamid, telefono, direccion: "saliente", tipo: t.tipo, texto: pie || nombre, media_id: mediaId, media_tipo: mime,
-        enviado_en: new Date(ok.ahora).toISOString(), numero_negocio: ok.numero, autor: yo.id, crudo: { archivo: nombre, pie },
+        wamid, telefono, direccion: "saliente", tipo: t.tipo, texto: voz ? "Nota de voz" : pie || nombre, media_id: mediaId,
+        media_tipo: voz ? "audio/ogg; codecs=opus" : mime,
+        enviado_en: new Date(ok.ahora).toISOString(), numero_negocio: ok.numero, autor: yo.id, crudo: voz ? { archivo: nombre, voz: true } : { archivo: nombre, pie },
       });
     }
-    return json({ ok: true, wamid, media_id: mediaId, tipo: t.tipo });
+    return json({ ok: true, wamid, media_id: mediaId, tipo: t.tipo, voz });
   }
 
   if (body.accion === "archivo") {

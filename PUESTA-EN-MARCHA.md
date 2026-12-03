@@ -189,3 +189,11 @@ El botón **Configuración** (arriba, solo para supervisores y admins; muestra u
 - **Mensajes enviados:** al confirmarse el envío quedan como enviados al instante, sin esperar al WebSocket (si llega después, se reemplaza por el real).
 - Si aun así el indicador queda amarillo: Supabase, Database, Replication (o Publications), verificar que `wa_chats`, `wa_mensajes`, `wa_estados` y `wa_vendedores` estén en `supabase_realtime`.
 - Solo cambió `panel/`: se publica subiendo a GitHub y tocando Desplegar en Ferozo.
+
+## Celular: fotos, videos, notas de voz y app instalable (04/12/2026)
+- **Notas de voz nativas:** el micrófono del compositor graba y manda el audio como nota de voz de WhatsApp (Ogg/Opus mono con `"voice": true`). Chrome y Android graban WebM/Opus y la bandeja lo pasa a Ogg sin recodificar (`panel/js/ogg-opus.js`). Si el navegador no puede (Safari viejo), llega como audio común y la bandeja lo avisa.
+- Hasta 512 KB (unos 3 min y medio) WhatsApp muestra el play directo; más largo, el cliente lo descarga antes de escuchar.
+- **Clip:** sacar foto y grabar video (solo en celular), fotos y videos de la galería (hasta 10 juntos) y documentos o audios. Las fotos se achican a 2048 px en JPG antes de subir. Videos: MP4 o 3GP de hasta 16 MB (los .MOV del iPhone no los acepta WhatsApp).
+- Las fotos y audios recibidos se cargan solos en la charla; los videos y documentos, al tocarlos. Visor de fotos a pantalla completa.
+- **App instalable:** `manifest.webmanifest`, `sw.js` (sin caché) e íconos en `panel/iconos/`. En Android aparece "Instalar app"; en iPhone: Compartir > Agregar a inicio. El botón "atrás" del celular vuelve a la lista.
+- Hay que volver a desplegar la función `panel` (acepta el campo `voz`) además de publicar el panel en Ferozo.

@@ -312,3 +312,87 @@ body:has(#adjunto:not([hidden])) .toast { bottom:170px; }
 @keyframes pulso { 50% { opacity:.35; } }
 @media (max-width:760px) { .estado-vivo .t { display:none; } .estado-vivo { padding:8px; } }
 @media (prefers-reduced-motion:reduce) { .estado-vivo .punto-vivo { animation:none; } }
+
+/* ===================== Celular: fotos, videos, audios y notas de voz ===================== */
+@supports (height:100dvh) { .app { height:100dvh; } .pantalla { min-height:100dvh; } }
+#btn-instalar svg.ic { width:16px; height:16px; }
+
+/* Compositor: clip | texto | micrófono o enviar */
+.compositor { position:relative; padding-bottom:calc(12px + env(safe-area-inset-bottom)); }
+.adjuntar-caja { position:relative; }
+.compositor .enviar.microfono { background:var(--naranja); }
+.menu-adjuntar { position:absolute; left:0; bottom:calc(100% + 8px); z-index:40; min-width:210px; display:flex; flex-direction:column; padding:6px; border-radius:var(--r); background:var(--blanco); border:1px solid var(--linea); box-shadow:var(--sombra-alta); animation:subir var(--t) var(--ease) both; }
+.menu-adjuntar button { display:flex; align-items:center; gap:12px; padding:11px 12px; border:0; border-radius:10px; background:transparent; color:var(--negro); font:500 14.5px/1.2 var(--display); text-align:left; cursor:pointer; }
+.menu-adjuntar button:hover, .menu-adjuntar button:focus-visible { background:var(--hover); }
+.menu-adjuntar svg.ic { width:20px; height:20px; color:var(--naranja); flex:none; }
+
+/* Archivos elegidos antes de mandar (varios a la vez) */
+.adjunto { flex-direction:column; align-items:stretch; gap:6px; }
+.adjuntos-fila { display:flex; gap:8px; overflow-x:auto; padding-bottom:2px; scrollbar-width:thin; }
+.adj { position:relative; flex:none; width:84px; display:flex; flex-direction:column; gap:2px; }
+.adj img, .adj video, .adj .ic-doc { width:84px; height:84px; object-fit:cover; border-radius:10px; display:grid; place-items:center; background:var(--naranja-suave); color:var(--naranja); }
+.adj .adj-tipo { position:absolute; left:6px; top:62px; width:18px; height:18px; color:#fff; filter:drop-shadow(0 1px 2px rgba(0,0,0,.6)); }
+.adj .adj-tipo svg.ic { width:18px; height:18px; }
+.adj-nombre { font-size:11.5px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.adj-peso { font-size:11px; color:var(--muted); }
+.adj-quitar { position:absolute; top:4px; right:4px; width:26px; height:26px; border-radius:50%; border:0; display:grid; place-items:center; background:rgba(20,14,10,.62); color:#fff; cursor:pointer; }
+.adj-quitar svg.ic { width:15px; height:15px; }
+.adjuntos-nota { font-size:12px; color:var(--muted); }
+
+/* Grabando una nota de voz: reemplaza la fila del compositor */
+.compositor.grabando .adjuntar-caja, .compositor.grabando textarea, .compositor.grabando #btn-enviar, .compositor.grabando #btn-microfono, .compositor.grabando .adjunto { display:none !important; }
+.grabacion { grid-column:1 / -1; display:flex; align-items:center; gap:10px; min-height:42px; }
+.grab-cancelar { color:var(--rojo); }
+.grab-punto { width:10px; height:10px; border-radius:50%; background:var(--rojo); flex:none; animation:latido 1s ease-in-out infinite; }
+.compositor.en-pausa .grab-punto { animation:none; background:var(--tenue); }
+.grab-tiempo { font:600 15px/1 var(--display); font-variant-numeric:tabular-nums; min-width:44px; }
+.grab-onda { flex:1; min-width:0; height:30px; display:flex; align-items:center; justify-content:flex-end; gap:2px; overflow:hidden; }
+.grab-onda i { display:block; width:3px; min-height:3px; border-radius:2px; background:var(--naranja); flex:none; transition:height 80ms linear; }
+.compositor.en-pausa .grab-onda i { background:var(--tenue); }
+
+/* Fotos, audios y videos en la charla */
+.burbuja .pie { display:block; margin-top:6px; white-space:pre-wrap; }
+.foto { display:block; padding:0; border:0; background:none; cursor:zoom-in; border-radius:10px; overflow:hidden; max-width:min(280px, 100%); }
+.foto img { display:block; max-width:100%; max-height:320px; border-radius:10px; }
+.foto.vacia { display:flex; align-items:center; gap:8px; padding:14px 16px; background:var(--hover); color:var(--muted); cursor:default; font-size:13px; }
+.foto.vacia svg.ic { width:22px; height:22px; }
+.audio { display:flex; align-items:center; gap:8px; min-width:min(260px, 62vw); }
+.audio audio { flex:1; min-width:0; height:40px; }
+.audio-ic { width:34px; height:34px; border-radius:50%; flex:none; display:grid; place-items:center; background:var(--hover); color:var(--muted); }
+.audio-ic.voz { background:var(--naranja); color:#fff; }
+.audio-ic svg.ic { width:17px; height:17px; }
+.audio-txt { color:var(--muted); font-size:13.5px; }
+.video { display:block; max-width:min(300px, 100%); max-height:360px; border-radius:10px; background:#000; }
+.video-tapa { display:flex; align-items:center; justify-content:center; gap:8px; width:min(240px, 100%); height:140px; border:0; border-radius:10px; background:#241a15; color:#fff; font:600 14px/1 var(--display); cursor:pointer; }
+.video-tapa svg.ic { width:30px; height:30px; }
+.video-tapa:disabled { opacity:.6; cursor:default; }
+.archivo-nombre { min-width:0; overflow-wrap:anywhere; }
+.btn-sec.chico { padding:5px 9px; font-size:12px; }
+
+/* Visor de fotos a pantalla completa */
+.visor { width:100vw; height:100vh; max-width:none; max-height:none; margin:0; padding:0; border:0; background:rgba(12,9,7,.94); color:#fff; }
+@supports (height:100dvh) { .visor { height:100dvh; } }
+.visor[open] { display:flex; flex-direction:column; }
+.visor::backdrop { background:rgba(12,9,7,.94); }
+.visor-barra { display:flex; justify-content:flex-end; gap:8px; padding:calc(10px + env(safe-area-inset-top)) 12px 10px; }
+.visor-barra .btn-icono { background:rgba(255,255,255,.12); color:#fff; border-color:transparent; }
+.visor-centro { flex:1; min-height:0; display:grid; place-items:center; padding:8px 8px calc(16px + env(safe-area-inset-bottom)); }
+.visor-centro img { max-width:100%; max-height:100%; object-fit:contain; border-radius:6px; touch-action:pinch-zoom; }
+
+/* Celular */
+@media (max-width:760px) {
+  .compositor { padding:8px 8px calc(8px + env(safe-area-inset-bottom)); gap:6px; }
+  .compositor textarea { font-size:16px; }               /* con menos de 16px el iPhone hace zoom al escribir */
+  .compositor .adjuntar, .compositor .enviar { width:44px; height:44px; }
+  .menu-adjuntar { min-width:230px; }
+  .menu-adjuntar button { padding:14px 12px; font-size:15.5px; }
+  .burbuja { max-width:88%; }
+  .audio { min-width:min(240px, 64vw); }
+  #btn-instalar .txt { display:none; }
+  .barra { padding-top:env(safe-area-inset-top); }
+}
+@media (display-mode:standalone) { .barra { padding-top:env(safe-area-inset-top); } }
+@media (prefers-reduced-motion:reduce) { .grab-punto { animation:none; } }
+/* Con la muesca del iPhone, la barra crece lo que ocupa la muesca */
+.app { grid-template-rows:calc(var(--barra-alto) + env(safe-area-inset-top)) minmax(0, 1fr); }
+.barra { padding-top:env(safe-area-inset-top); }

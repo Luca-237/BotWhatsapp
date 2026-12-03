@@ -9,9 +9,35 @@
   const P = window.Prioridad;
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
+
+  // Pinta cambiando solo lo que cambió (en vez de reescribir todo): no hay parpadeo, las fotos ya cargadas no se
+  // recargan, un audio que se está escuchando no se corta y no se pierde el scroll ni el hover.
+  function igual(v, n) { return v.nodeType === n.nodeType && (v.nodeType === 1 ? v.outerHTML === n.outerHTML : v.nodeValue === n.nodeValue); }
+  function sincronizar(el, nuevos) {
+    const viejos = Array.from(el.childNodes);
+    let cambio = false;
+    nuevos.forEach((n, i) => {
+      const v = viejos[i];
+      if (!v) { el.appendChild(n); cambio = true; return; }
+      if (igual(v, n)) return;
+      cambio = true;
+      if (v.nodeType !== 1 || v.nodeName !== n.nodeName || /^(AUDIO|VIDEO|IMG)$/.test(v.nodeName)) { el.replaceChild(n, v); return; }
+      for (const at of Array.from(v.attributes)) if (!n.hasAttribute(at.name)) v.removeAttribute(at.name);
+      for (const at of Array.from(n.attributes)) if (v.getAttribute(at.name) !== at.value) v.setAttribute(at.name, at.value);
+      sincronizar(v, Array.from(n.childNodes));
+    });
+    for (let i = viejos.length - 1; i >= nuevos.length; i--) { el.removeChild(viejos[i]); cambio = true; }
+    return cambio;
+  }
+  function ponerHtml(el, html) {
+    const t = document.createElement("template");
+    t.innerHTML = html;
+    return sincronizar(el, Array.from(t.content.childNodes));
+  }
+
   const S = {
     yo: null, vendedores: new Map(), chats: new Map(), mensajes: new Map(),
-    filtro: "cola", buscar: "", sel: null, nuevas: new Set(), enCola: new Set(), cargado: false, archivos: new Map(), entregas: new Map(), adjunto: null,
+    filtro: "cola", buscar: "", sel: null, nuevas: new Set(), enCola: new Set(), cargado: false, archivos: new Map(), entregas: new Map(), adjuntos: [], cargando: new Set(), fallidos: new Set(),
   };
   const sup = () => S.yo && (S.yo.rol === "supervisor" || S.yo.rol === "admin");
 
@@ -117,10 +143,10 @@
     if (!S.cargado) return;
     if (!l.length) {
       const txt = S.buscar ? "No hay charlas que coincidan." : S.filtro === "cola" ? "No hay nadie esperando. Cuando el bot derive una charla, aparece acá y suena la alerta." : S.filtro === "mias" ? "No tenés charlas tomadas." : "Todavía no hay charlas.";
-      $("lista").innerHTML = `<div class="vacio">${I(S.filtro === "cola" ? "bandeja" : "charla")}${esc(txt)}</div>`;
+      ponerHtml($("lista"), `<div class="vacio">${I(S.filtro === "cola" ? "bandeja" : "charla")}${esc(txt)}</div>`);
       return;
     }
-    $("lista").innerHTML = l.map(itemHtml).join("");
+    ponerHtml($("lista"), l.map(itemHtml).join(""));
   }
   $("lista").addEventListener("click", (e) => { const b = e.target.closest(".item"); if (b) abrir(b.dataset.tel); });
   document.querySelectorAll(".pestanas button").forEach((b) => b.addEventListener("click", () => {
@@ -132,7 +158,12 @@
 
   // ---------- Charla ----------
   async function abrir(tel) {
-    if (S.sel !== tel && S.adjunto) quitarAdjunto();
+    if (S.sel !== tel) {
+      if (S.adjuntos.length) quitarAdjuntos();
+      if (grab) { descartarGrabacion(); toast("Se descartó la nota de voz que estabas grabando."); }
+    }
+    // En el celular, el botón "atrás" vuelve a la lista en vez de salir de la bandeja
+    if (enCelular()) { if (history.state && history.state.charla) history.replaceState({ charla: tel }, ""); else history.pushState({ charla: tel }, ""); }
     S.sel = tel; S.nuevas.delete(tel);
     $("sin-charla").hidden = true;
     $("charla-activa").hidden = false;
@@ -148,7 +179,17 @@
     } catch (e) { toast(e.message, true); }
   }
   $("btn-volver").innerHTML = I("volver");
-  $("btn-volver").addEventListener("click", () => { $("cuerpo").classList.remove("viendo-charla"); });
+  const enCelular = () => window.matchMedia("(max-width: 760px)").matches;
+  function volverALista() {
+    if (grab) descartarGrabacion();
+    menuAdjuntar(false);
+    $("cuerpo").classList.remove("viendo-charla");
+  }
+  $("btn-volver").addEventListener("click", () => { if (history.state && history.state.charla) history.back(); else volverALista(); });
+  window.addEventListener("popstate", () => {
+    if ($("visor").open && !(history.state && history.state.visor)) { cerrarVisor(); return; }
+    if (!(history.state && history.state.charla)) volverALista();
+  });
 
   function pintarCabecera() {
     const c = S.chats.get(S.sel); if (!c) return;
@@ -183,6 +224,8 @@
     const v = P.ventanaRestante(c, ahora);
     const abierta = v != null && v > 0;
     $("compositor").hidden = !(puede && abierta);
+    if ($("compositor").hidden && grab) { descartarGrabacion(); toast("Se descartó la nota de voz: ya no podés escribir en esta charla."); }
+    pintarBotonEnviar();
     const b = $("bloqueo");
     let motivo = "";
     if (c.estado === "bot") motivo = "La está atendiendo el bot. Si pide una persona o termina el guion, pasa a la cola.";
@@ -227,13 +270,8 @@
     let autor = "";
     if (!seguida && !deCliente) autor = `<span class="autor">${vendedor ? esc((S.vendedores.get(m.autor) || {}).nombre || "Vendedor") : "Bot"}</span>`;
     let cuerpo;
-    if (m.media_id && S.archivos.has(m.media_id) && /^image\//.test(m.media_tipo || "")) {
-      cuerpo = `<img src="${esc(S.archivos.get(m.media_id))}" alt="${deCliente ? "Archivo del cliente" : "Imagen enviada"}" style="display:block;max-width:240px;max-height:220px;border-radius:8px">` + (m.texto && !/\.\w{2,4}$/.test(m.texto) ? `<span style="display:block;margin-top:4px">${esc(m.texto)}</span>` : "");
-    } else if (m.media_id && m._enviando) {
-      cuerpo = `<span class="archivo">${I("archivo")}<span>${esc(m.texto || "Archivo")}</span></span>`;
-    } else if (m.media_id) {
-      cuerpo = `<span class="archivo">${I("archivo")}<span>${esc(m.texto || (m.media_tipo || "Archivo"))}</span><button type="button" class="btn-sec" data-media="${esc(m.media_id)}" data-tipo="${esc(m.media_tipo || "")}">Ver</button></span>`;
-    } else if (deCliente && m.opcion_id) {
+    if (m.media_id) cuerpo = medioHtml(m, deCliente);
+    else if (deCliente && m.opcion_id) {
       cuerpo = `<span class="eleccion">${I("cerrar")}${esc(m.texto)}</span>`;
     } else if (!deCliente && m.tipo === "interactive" && /\n· /.test(m.texto || "")) {
       const [cab, ...ops] = String(m.texto).split("\n· ");
@@ -242,6 +280,49 @@
       cuerpo = `<span class="archivo">${I("archivo")}<span>${esc(String(m.texto || "").replace(/^\[documento\]\s*/, ""))}</span></span>`;
     } else cuerpo = esc(m.texto || (m.tipo === "audio" ? "Audio" : "[" + m.tipo + "]"));
     return `<div class="burbuja ${clase}${seguida ? " seguida" : ""}${m._enviando ? " enviando" : ""}">${autor}${cuerpo}<span class="meta">${esc(hora(m.enviado_en))}${deCliente ? "" : tildeHtml(m)}</span></div>`;
+  }
+
+  // Fotos, audios, videos y documentos dentro de la charla
+  const esArchivoNombre = (t) => /\.\w{2,4}$/.test(t || "");
+  function pieHtml(m) { return m.texto && !esArchivoNombre(m.texto) && m.texto !== "Nota de voz" ? `<span class="pie">${esc(m.texto)}</span>` : ""; }
+  function medioHtml(m, deCliente) {
+    const mt = (m.media_tipo || "").toLowerCase();
+    const id = m.media_id, url = S.archivos.get(id);
+    const tipo = m.tipo === "sticker" ? "image" : m.tipo === "document" ? "document" : /^image\//.test(mt) ? "image"
+      : /^audio\//.test(mt) || m.tipo === "audio" ? "audio" : /^video\//.test(mt) || m.tipo === "video" ? "video" : "document";
+    const fallo = S.fallidos.has(id) ? `<button type="button" class="btn-sec chico" data-reintentar="${esc(id)}">Reintentar</button>` : "";
+    if (tipo === "image") {
+      if (url) return `<button type="button" class="foto" data-ver="${esc(id)}" aria-label="Ver la foto en grande"><img src="${esc(url)}" alt="${deCliente ? "Foto del cliente" : "Foto enviada"}"></button>` + pieHtml(m);
+      return `<span class="foto vacia">${I("imagen")}<span>${fallo ? "No se pudo cargar la foto" : "Cargando foto…"}</span>${fallo}</span>` + pieHtml(m);
+    }
+    if (tipo === "audio") {
+      const voz = /opus/.test(mt) || m.texto === "Nota de voz";
+      const cab = `<span class="audio-ic${voz ? " voz" : ""}">${I(voz ? "microfono" : "musica")}</span>`;
+      if (url) return `<span class="audio">${cab}<audio controls preload="metadata" src="${esc(url)}"></audio></span>`;
+      return `<span class="audio">${cab}<span class="audio-txt">${fallo ? "No se pudo cargar el audio" : voz ? "Nota de voz…" : "Audio…"}</span>${fallo}</span>`;
+    }
+    if (tipo === "video") {
+      if (url) return `<video class="video" controls playsinline preload="metadata" src="${esc(url)}"></video>` + pieHtml(m);
+      return `<button type="button" class="video-tapa" data-media="${esc(id)}" data-tipo="video"${m._enviando ? " disabled" : ""}>${I("play")}<span>Ver video</span></button>` + pieHtml(m);
+    }
+    const nombre = String(m.texto || mt || "Archivo").replace(/^\[documento\]\s*/, "");
+    return `<span class="archivo">${I("archivo")}<span class="archivo-nombre">${esc(nombre)}</span>${m._enviando ? "" : `<button type="button" class="btn-sec" data-media="${esc(id)}" data-tipo="${esc(mt)}">Abrir</button>`}</span>`;
+  }
+  // Las fotos y los audios de la charla abierta se cargan solos (de a 3); los videos y documentos, al tocarlos
+  function cargarMedios() {
+    const tel = S.sel;
+    const ms = S.mensajes.get(tel) || [];
+    for (const m of ms) {
+      if (S.cargando.size >= 3) break;
+      if (!m.media_id || m._enviando || S.archivos.has(m.media_id) || S.cargando.has(m.media_id) || S.fallidos.has(m.media_id)) continue;
+      if (!(m.tipo === "image" || m.tipo === "sticker" || m.tipo === "audio")) continue;
+      const id = m.media_id;
+      S.cargando.add(id);
+      API.archivo(id)
+        .then((u) => { S.archivos.set(id, u); })
+        .catch(() => { S.fallidos.add(id); })
+        .finally(() => { S.cargando.delete(id); if (S.sel === tel) pintarMensajes(false); });
+    }
   }
 
   function pintarMensajes(alFinal) {
@@ -259,19 +340,55 @@
       h += burbujaHtml(m, prev); prev = m;
     }
     if (!ms.length) h = '<div class="vacio">Sin mensajes.</div>';
-    cont.innerHTML = h;
-    if (alFinal || cerca) cont.scrollTop = cont.scrollHeight;
+    const cambio = ponerHtml(cont, h);
+    if (alFinal || (cambio && cerca)) cont.scrollTop = cont.scrollHeight;
+    cargarMedios();
   }
+  // Si una foto termina de cargar y se estaba viendo el final, se sigue viendo el final
+  let pegadoAbajo = true;
+  $("mensajes").addEventListener("scroll", () => { const c = $("mensajes"); pegadoAbajo = c.scrollHeight - c.scrollTop - c.clientHeight < 120; }, { passive: true });
+  $("mensajes").addEventListener("load", (e) => { if (e.target.tagName === "IMG" && pegadoAbajo) { const c = $("mensajes"); c.scrollTop = c.scrollHeight; } }, true);
+  $("mensajes").addEventListener("loadedmetadata", () => { if (pegadoAbajo) { const c = $("mensajes"); c.scrollTop = c.scrollHeight; } }, true);
+  // Un solo audio o video a la vez, como en WhatsApp
+  $("mensajes").addEventListener("play", (e) => { document.querySelectorAll("#mensajes audio, #mensajes video").forEach((x) => { if (x !== e.target) x.pause(); }); }, true);
   $("mensajes").addEventListener("click", async (e) => {
-    const b = e.target.closest("[data-media]"); if (!b) return;
-    b.disabled = true; b.textContent = "Abriendo…";
+    const r = e.target.closest("[data-reintentar]");
+    if (r) { S.fallidos.delete(r.dataset.reintentar); pintarMensajes(false); return; }
+    const f = e.target.closest("[data-ver]");
+    if (f) { abrirVisor(f.dataset.ver); return; }
+    const b = e.target.closest("[data-media]"); if (!b || b.disabled) return;
+    const span = b.querySelector("span") || b;
+    const antes = span.textContent;
+    b.disabled = true; span.textContent = "Abriendo…";
     try {
       const url = S.archivos.get(b.dataset.media) || await API.archivo(b.dataset.media);
       S.archivos.set(b.dataset.media, url);
-      if (/^image\//.test(b.dataset.tipo)) pintarMensajes(false);
-      else { window.open(url, "_blank", "noopener"); b.textContent = "Ver"; b.disabled = false; }
-    } catch (err) { toast(err.message, true); b.textContent = "Ver"; b.disabled = false; }
+      if (b.dataset.tipo === "video" || /^video\//.test(b.dataset.tipo)) {
+        pintarMensajes(false);
+        const v = Array.from($("mensajes").querySelectorAll("video")).find((x) => x.getAttribute("src") === url);
+        if (v) v.play().catch(() => {});
+      } else { window.open(url, "_blank", "noopener"); span.textContent = antes; b.disabled = false; }
+    } catch (err) { toast(err.message, true); span.textContent = antes; b.disabled = false; }
   });
+
+  // Visor de fotos a pantalla completa
+  $("visor-cerrar").innerHTML = I("x");
+  $("visor-bajar").innerHTML = I("descargar") + "<span>Descargar</span>";
+  function abrirVisor(id) {
+    const url = S.archivos.get(id); if (!url) return;
+    $("visor-img").src = url;
+    $("visor-bajar").href = url;
+    $("visor-bajar").download = "foto-" + id + ".jpg";
+    const d = $("visor");
+    if (d.showModal) d.showModal(); else d.setAttribute("open", "");
+    // "Atrás" cierra la foto y deja la charla abierta
+    history.pushState(Object.assign({}, history.state, { visor: true }), "");
+  }
+  function cerrarVisor() { const d = $("visor"); if (d.open) { if (d.close) d.close(); else d.removeAttribute("open"); } }
+  function salirVisor() { if (history.state && history.state.visor) history.back(); else cerrarVisor(); }
+  $("visor-cerrar").addEventListener("click", salirVisor);
+  $("visor").addEventListener("click", (e) => { if (e.target === $("visor") || e.target.classList.contains("visor-centro")) salirVisor(); });
+  $("visor").addEventListener("cancel", (e) => { e.preventDefault(); salirVisor(); });   // tecla Esc
 
   // ---------- Ficha ----------
   function pintarFicha() {
@@ -337,52 +454,95 @@
 
   // ---------- Enviar ----------
   const ta = $("texto");
+  const tactil = window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
   $("btn-enviar").innerHTML = I("enviar");
-  ta.addEventListener("input", () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 140) + "px"; });
-  ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("compositor").requestSubmit(); } });
-  // ---------- Adjuntos: clip, arrastrar y soltar, o pegar una imagen ----------
-  const MB = 1024 * 1024;
-  const DOCS = /\.(pdf|docx?|xlsx?|pptx?|txt|csv)$/i;
-  function revisarAdjunto(f) {
-    const mime = (f.type || "").toLowerCase();
-    let max;
-    if (mime === "image/jpeg" || mime === "image/png") max = 5 * MB;
-    else if (/^(video\/(mp4|3gpp)|audio\/(aac|mp4|mpeg|amr|ogg))/.test(mime) || DOCS.test(f.name || "") || /^image\//.test(mime)) max = 16 * MB;
-    else return "WhatsApp no acepta ese tipo de archivo. Probá con JPG, PNG, PDF, Word, Excel, PowerPoint, MP4 o audio.";
-    if (f.size > max) return `El archivo pesa ${(f.size / MB).toFixed(1)} MB: el máximo para este tipo es ${max / MB} MB.`;
-    if (!f.size) return "El archivo está vacío.";
-    return "";
+  $("btn-microfono").innerHTML = I("microfono");
+  if (tactil) ta.placeholder = "Mensaje";
+  ta.addEventListener("input", () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 140) + "px"; pintarBotonEnviar(); });
+  // En la PC Enter envía; en el celular Enter baja de línea (como en WhatsApp) y se envía con el botón
+  ta.addEventListener("keydown", (e) => { if (!tactil && e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("compositor").requestSubmit(); } });
+  // Sin texto ni archivos se ve el micrófono; apenas se escribe algo, el botón de enviar
+  function pintarBotonEnviar() {
+    const vacio = !ta.value.trim() && !S.adjuntos.length;
+    const mic = vacio && window.Grabador && Grabador.soportado();
+    $("btn-microfono").hidden = !mic;
+    $("btn-enviar").hidden = mic;
   }
-  function tamanio(n) { return n < 1024 * 1024 ? Math.max(1, Math.round(n / 1024)) + " KB" : (n / MB).toFixed(1) + " MB"; }
-  function ponerAdjunto(f) {
-    if (!f) return;
+
+  // ---------- Adjuntos: menú (cámara, video, galería, documento), arrastrar y soltar, o pegar ----------
+  const MAX_ADJUNTOS = 10;
+  function tamanio(n) { return n < 1024 * 1024 ? Math.max(1, Math.round(n / 1024)) + " KB" : (n / Medios.MB).toFixed(1) + " MB"; }
+  async function agregarArchivos(lista) {
+    const archivos = Array.from(lista || []).filter(Boolean);
+    if (!archivos.length) return;
     if ($("compositor").hidden) { toast("Para mandar un archivo primero tomá la charla.", true); return; }
-    // Una imagen pegada sin nombre propio
-    if (!f.name || f.name === "image.png") f = new File([f], "imagen-" + new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-") + "." + ((f.type.split("/")[1] || "png").replace("jpeg", "jpg")), { type: f.type });
-    const err = revisarAdjunto(f);
-    if (err) { toast(err, true); return; }
-    quitarAdjunto();
-    S.adjunto = { file: f, url: /^image\//.test(f.type) ? URL.createObjectURL(f) : "" };
+    const tel = S.sel;
+    let aviso = null;
+    for (let f of archivos) {
+      if (S.adjuntos.length >= MAX_ADJUNTOS) { toast("Se pueden mandar hasta " + MAX_ADJUNTOS + " archivos juntos.", true); break; }
+      // Una imagen pegada sin nombre propio
+      if (!f.name || f.name === "image.png") f = new File([f], "imagen-" + new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-") + "." + ((f.type.split("/")[1] || "png").replace("jpeg", "jpg")), { type: f.type });
+      f = Medios.normalizar(f);
+      const c = Medios.clasificar(f);
+      if (c.error) { toast((archivos.length > 1 ? f.name + ": " : "") + c.error, true); continue; }
+      if (c.tipo === "image") {
+        if (!aviso && f.size > 1.5 * Medios.MB) { toast("Preparando la foto…"); aviso = true; }
+        try { f = await Medios.prepararImagen(f); } catch (e) { toast(e.message, true); continue; }
+      }
+      if (S.sel !== tel) return;                     // cambió de charla mientras se preparaba
+      const tipo = c.tipo === "image" && !/^image\/(jpeg|png)$/.test(f.type) ? "document" : c.tipo;
+      S.adjuntos.push({ file: f, tipo, url: tipo === "image" || tipo === "video" ? URL.createObjectURL(f) : "" });
+    }
+    pintarAdjuntos();
+    if (!tactil) ta.focus();
+  }
+  function iconoTipo(t) { return t === "video" ? "video" : t === "audio" ? "microfono" : t === "image" ? "imagen" : "archivo"; }
+  function pintarAdjuntos() {
     const a = $("adjunto");
-    a.innerHTML = (S.adjunto.url ? `<img src="${esc(S.adjunto.url)}" alt="">` : `<span class="ic-doc">${I("archivo")}</span>`)
-      + `<span class="datos"><span class="nombre">${esc(f.name)}</span><span class="peso">${esc(tamanio(f.size))} · el texto que escribas va al pie</span></span>`
-      + `<button type="button" class="btn-icono plano" id="btn-quitar-adjunto" aria-label="Quitar archivo">${I("x")}</button>`;
+    if (!S.adjuntos.length) { a.hidden = true; a.innerHTML = ""; pintarBotonEnviar(); return; }
+    const pie = S.adjuntos.some((x) => x.tipo !== "audio");
+    a.innerHTML = '<div class="adjuntos-fila">' + S.adjuntos.map((x, i) => `<div class="adj">`
+      + (x.tipo === "image" ? `<img src="${esc(x.url)}" alt="">` : x.tipo === "video" ? `<video src="${esc(x.url)}" muted playsinline preload="metadata"></video><span class="adj-tipo">${I("video")}</span>` : `<span class="ic-doc">${I(iconoTipo(x.tipo))}</span>`)
+      + `<span class="adj-nombre">${esc(x.voz ? "Nota de voz" : x.file.name)}</span><span class="adj-peso">${esc(tamanio(x.file.size))}</span>`
+      + `<button type="button" class="adj-quitar" data-quitar="${i}" aria-label="Quitar ${esc(x.file.name)}">${I("x")}</button></div>`).join("") + "</div>"
+      + `<span class="adjuntos-nota">${S.adjuntos.length > 1 ? S.adjuntos.length + " archivos. " : ""}${pie ? "El texto que escribas va al pie" + (S.adjuntos.length > 1 ? " del primero." : ".") : "Se mandan tal cual."}</span>`;
     a.hidden = false;
-    $("btn-enviar").disabled = false;
-    ta.focus();
+    pintarBotonEnviar();
   }
-  function quitarAdjunto(liberar = true) {
-    if (S.adjunto && S.adjunto.url && liberar) URL.revokeObjectURL(S.adjunto.url);
-    S.adjunto = null;
-    $("adjunto").hidden = true; $("adjunto").innerHTML = "";
+  function quitarAdjuntos(liberar = true) {
+    if (liberar) S.adjuntos.forEach((x) => { if (x.url) URL.revokeObjectURL(x.url); });
+    S.adjuntos = [];
+    pintarAdjuntos();
   }
+  $("adjunto").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-quitar]"); if (!b) return;
+    const [x] = S.adjuntos.splice(Number(b.dataset.quitar), 1);
+    if (x && x.url) URL.revokeObjectURL(x.url);
+    pintarAdjuntos();
+  });
+
+  // Menú del clip
   $("btn-adjuntar").innerHTML = I("clip");
-  $("btn-adjuntar").addEventListener("click", () => $("archivo-input").click());
-  $("archivo-input").addEventListener("change", (e) => { ponerAdjunto(e.target.files[0]); e.target.value = ""; });
-  $("adjunto").addEventListener("click", (e) => { if (e.target.closest("#btn-quitar-adjunto")) { quitarAdjunto(); ta.focus(); } });
+  const menuAdj = $("menu-adjuntar");
+  menuAdj.querySelectorAll("[data-icono]").forEach((b) => b.insertAdjacentHTML("afterbegin", I(b.dataset.icono)));
+  if (!tactil) menuAdj.querySelectorAll(".solo-tactil").forEach((b) => b.remove());
+  function menuAdjuntar(abrirlo) {
+    menuAdj.hidden = !abrirlo;
+    $("btn-adjuntar").setAttribute("aria-expanded", abrirlo ? "true" : "false");
+  }
+  $("btn-adjuntar").addEventListener("click", (e) => { e.stopPropagation(); menuAdjuntar(menuAdj.hidden); });
+  menuAdj.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-entrada]"); if (!b) return;
+    menuAdjuntar(false);
+    $(b.dataset.entrada).click();
+  });
+  document.addEventListener("click", (e) => { if (!menuAdj.hidden && !e.target.closest("#menu-adjuntar")) menuAdjuntar(false); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !menuAdj.hidden) menuAdjuntar(false); });
+  ["in-camara", "in-video", "in-galeria", "in-doc"].forEach((id) => $(id).addEventListener("change", (e) => { const fs = [...e.target.files]; e.target.value = ""; agregarArchivos(fs); }));
+
   ta.addEventListener("paste", (e) => {
-    const f = [...(e.clipboardData ? e.clipboardData.files : [])][0];
-    if (f) { e.preventDefault(); ponerAdjunto(f); }
+    const fs = [...(e.clipboardData ? e.clipboardData.files : [])];
+    if (fs.length) { e.preventDefault(); agregarArchivos(fs); }
   });
   let arrastres = 0;
   const hayArchivos = (e) => e.dataTransfer && [...e.dataTransfer.types].includes("Files");
@@ -392,24 +552,22 @@
   $("charla").addEventListener("drop", (e) => {
     if (!hayArchivos(e) || !S.sel) return;
     e.preventDefault(); arrastres = 0; $("soltar-aqui").hidden = true;
-    ponerAdjunto(e.dataTransfer.files[0]);
+    agregarArchivos(e.dataTransfer.files);
   });
 
-  async function mandarAdjunto(tel, texto) {
-    const { file, url } = S.adjunto;
-    const mime = (file.type || "").toLowerCase();
-    const tipo = /^image\/(jpeg|png)$/.test(mime) ? "image" : /^video\//.test(mime) ? "video" : /^audio\//.test(mime) ? "audio" : "document";
-    const tmp = "tmp-" + Date.now();
+  // Manda un archivo; mientras sube se ve en la charla con "Enviando"
+  async function mandarAdjunto(tel, a, texto) {
+    const { file } = a;
+    const mime = a.voz ? "audio/ogg; codecs=opus" : (file.type || "").toLowerCase();
+    const tmp = "tmp-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6);
+    const url = a.url || (a.tipo === "audio" ? URL.createObjectURL(file) : "");
     if (url) S.archivos.set(tmp, url);
-    const temporal = { wamid: tmp, telefono: tel, direccion: "saliente", tipo, texto: texto || file.name, media_id: tmp, media_tipo: mime, enviado_en: new Date().toISOString(), autor: S.yo.id, _enviando: true };
+    const temporal = { wamid: tmp, telefono: tel, direccion: "saliente", tipo: a.tipo, texto: a.voz ? "Nota de voz" : texto || file.name, media_id: tmp, media_tipo: mime, enviado_en: new Date().toISOString(), autor: S.yo.id, _enviando: true };
     const lista = S.mensajes.get(tel) || []; lista.push(temporal); S.mensajes.set(tel, lista);
-    const guardado = S.adjunto;
-    quitarAdjunto(false);
-    ta.value = ""; ta.style.height = "auto";
-    pintarMensajes(true);
+    if (S.sel === tel) pintarMensajes(true);
     try {
-      const r = await API.enviarArchivo(tel, file, texto);
-      // La imagen se sigue viendo sin volver a bajarla de Meta
+      const r = await API.enviarArchivo(tel, file, a.tipo === "audio" ? "" : texto, !!a.voz);
+      // Se sigue viendo (o escuchando) sin volver a bajarlo de Meta
       if (url && r && r.media_id) S.archivos.set(String(r.media_id), url);
       if (temporal._enviando && (S.mensajes.get(tel) || []).includes(temporal)) {
         temporal._enviando = false;
@@ -417,28 +575,19 @@
         if (r && r.media_id) temporal.media_id = String(r.media_id);
       }
       if (S.sel === tel) pintarMensajes(false);
+      return true;
     } catch (err) {
       toast(err.message, true);
       S.mensajes.set(tel, (S.mensajes.get(tel) || []).filter((m) => m !== temporal));
-      if (S.sel === tel) { S.adjunto = null; ponerAdjunto(guardado.file); if (guardado.url) URL.revokeObjectURL(guardado.url); ta.value = texto; }
-      pintarMensajes(true);
+      S.archivos.delete(tmp);
+      if (S.sel === tel) pintarMensajes(false);
+      return false;
     }
   }
 
-  $("compositor").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const texto = ta.value.trim(), tel = S.sel;
-    if (tel && S.adjunto) {
-      if (texto.length > 1024) { toast("El texto que acompaña al archivo es demasiado largo (máximo 1.024 caracteres).", true); return; }
-      $("btn-enviar").disabled = true;
-      try { await mandarAdjunto(tel, texto); } finally { $("btn-enviar").disabled = false; ta.focus(); }
-      return;
-    }
-    if (!texto || !tel) return;
-    $("btn-enviar").disabled = true;
+  async function mandarTexto(tel, texto) {
     const temporal = { wamid: "tmp-" + Date.now(), telefono: tel, direccion: "saliente", tipo: "text", texto, enviado_en: new Date().toISOString(), autor: S.yo.id, _enviando: true };
     const lista = S.mensajes.get(tel) || []; lista.push(temporal); S.mensajes.set(tel, lista);
-    ta.value = ""; ta.style.height = "auto";
     pintarMensajes(true);
     try {
       const r = await API.enviar(tel, texto);
@@ -447,11 +596,114 @@
         temporal._enviando = false; if (r && r.wamid) temporal.wamid = r.wamid;
         if (S.sel === tel) pintarMensajes(false);
       }
+      return true;
     } catch (err) {
       toast(err.message, true);
       S.mensajes.set(tel, (S.mensajes.get(tel) || []).filter((m) => m !== temporal));
-      ta.value = texto; pintarMensajes(true);
-    } finally { $("btn-enviar").disabled = false; ta.focus(); }
+      if (S.sel === tel) pintarMensajes(true);
+      return false;
+    }
+  }
+
+  let enviando = false;
+  $("compositor").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (enviando) return;
+    const texto = ta.value.trim(), tel = S.sel;
+    if (!tel || (!texto && !S.adjuntos.length)) return;
+    const lista = S.adjuntos.slice();
+    const conPie = lista.findIndex((x) => x.tipo !== "audio");
+    if (lista.length && conPie >= 0 && texto.length > 1024) { toast("El texto que acompaña al archivo es demasiado largo (máximo 1.024 caracteres).", true); return; }
+    enviando = true;
+    $("btn-enviar").disabled = true;
+    S.adjuntos = []; pintarAdjuntos();
+    ta.value = ""; ta.style.height = "auto"; pintarBotonEnviar();
+    try {
+      for (let i = 0; i < lista.length; i++) {
+        const ok = await mandarAdjunto(tel, lista[i], i === conPie ? texto : "");
+        if (!ok) {
+          // Lo que no salió vuelve al compositor para reintentar
+          if (S.sel === tel) { S.adjuntos = lista.slice(i).concat(S.adjuntos); pintarAdjuntos(); if (i <= conPie && texto && !ta.value) ta.value = texto; }
+          return;
+        }
+      }
+      if (texto && (!lista.length || conPie < 0)) {
+        if (!(await mandarTexto(tel, texto)) && S.sel === tel && !ta.value) ta.value = texto;
+      }
+    } finally {
+      enviando = false;
+      $("btn-enviar").disabled = false;
+      pintarBotonEnviar();
+      if (!tactil) ta.focus();
+    }
+  });
+
+  // ---------- Notas de voz ----------
+  // Se graba con el micrófono y llega al cliente como nota de voz de WhatsApp (Ogg/Opus, con "voice": true)
+  const MAX_VOZ = 15 * 60;
+  let grab = null, grabTimer = null, niveles = [];
+  const onda = $("grab-onda");
+  $("grab-cancelar").innerHTML = I("basura");
+  $("grab-enviar").innerHTML = I("enviar");
+  $("grab-pausa").innerHTML = I("pausa");
+  function minSeg(s) { s = Math.floor(s); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); }
+  function pintarOnda() {
+    const n = Math.max(12, Math.floor((onda.clientWidth || 160) / 5));
+    while (niveles.length < n) niveles.unshift(0);
+    niveles = niveles.slice(-n);
+    if (onda.childElementCount !== n) onda.innerHTML = "<i></i>".repeat(n);
+    Array.from(onda.children).forEach((b, i) => { b.style.height = Math.max(3, Math.round(niveles[i] * 26)) + "px"; });
+  }
+  async function empezarGrabacion() {
+    if (grab || !S.sel || $("compositor").hidden) return;
+    menuAdjuntar(false);
+    const tel = S.sel;
+    $("btn-microfono").disabled = true;
+    let g;
+    try { g = await Grabador.empezar(); }
+    catch (e) { toast(e.message, true); return; }
+    finally { $("btn-microfono").disabled = false; }
+    if (S.sel !== tel) { g.cancelar(); return; }
+    grab = g; grab.tel = tel; niveles = [];
+    $("compositor").classList.add("grabando");
+    $("grabacion").hidden = false;
+    $("grab-pausa").innerHTML = I("pausa"); $("grab-pausa").setAttribute("aria-label", "Pausar");
+    if (!g.voz) toast("En este navegador el audio llega como archivo de audio, no como nota de voz. Con Chrome o en Android llega como nota de voz.");
+    if (navigator.vibrate) { try { navigator.vibrate(30); } catch (e) {} }
+    grabTimer = setInterval(() => {
+      if (!grab) return;
+      const s = grab.segundos();
+      $("grab-tiempo").textContent = minSeg(s);
+      if (!grab.pausado) { niveles.push(grab.nivel()); pintarOnda(); }
+      if (s >= MAX_VOZ) enviarGrabacion();
+    }, 90);
+  }
+  function cerrarGrabacion() {
+    clearInterval(grabTimer); grabTimer = null; grab = null;
+    $("compositor").classList.remove("grabando", "en-pausa");
+    $("grabacion").hidden = true;
+    $("grab-tiempo").textContent = "0:00";
+    onda.innerHTML = "";
+    pintarBotonEnviar();
+  }
+  function descartarGrabacion() { if (!grab) return; grab.cancelar(); cerrarGrabacion(); }
+  async function enviarGrabacion() {
+    if (!grab) return;
+    const g = grab, tel = g.tel;
+    cerrarGrabacion();
+    let r;
+    try { r = await g.detener(); } catch (e) { toast(e.message, true); return; }
+    if (r.segundos < 1) { toast("La nota de voz es muy corta. Tocá el micrófono, hablá y tocá enviar."); return; }
+    if (r.archivo.size > 512 * 1024) toast("Es una nota larga: en WhatsApp el cliente la va a tener que descargar antes de escucharla.");
+    await mandarAdjunto(tel, { file: r.archivo, tipo: "audio", voz: r.voz }, "");
+  }
+  $("btn-microfono").addEventListener("click", empezarGrabacion);
+  $("grab-cancelar").addEventListener("click", descartarGrabacion);
+  $("grab-enviar").addEventListener("click", enviarGrabacion);
+  $("grab-pausa").addEventListener("click", () => {
+    if (!grab) return;
+    if (grab.pausado) { grab.seguir(); $("grab-pausa").innerHTML = I("pausa"); $("grab-pausa").setAttribute("aria-label", "Pausar"); $("compositor").classList.remove("en-pausa"); }
+    else { grab.pausar(); $("grab-pausa").innerHTML = I("microfono"); $("grab-pausa").setAttribute("aria-label", "Seguir grabando"); $("compositor").classList.add("en-pausa"); }
   });
 
   // ---------- Tiempo real ----------
@@ -482,16 +734,24 @@
   let enVivo = false, huboCaida = false, resincronizando = false, latidos = 0;
   function pintarVivo() {
     const e = $("estado-vivo");
+    if (e.dataset.estado === (enVivo ? "ok" : "caida")) return;
     e.dataset.estado = enVivo ? "ok" : "caida";
     e.querySelector(".t").textContent = enVivo ? "En vivo" : "Reconectando…";
     e.title = enVivo ? "Conectado: los mensajes llegan al instante" : "Sin conexión en vivo: se actualiza solo cada pocos segundos y vuelve a conectar";
   }
+  let timerCaida = null;
   function alEstadoVivo(s) {
     const antes = enVivo;
     enVivo = s === "SUBSCRIBED";
-    if (!enVivo) huboCaida = true;
-    pintarVivo();
-    if (enVivo && !antes && huboCaida) resincronizar();
+    if (enVivo) {
+      clearTimeout(timerCaida); timerCaida = null;
+      pintarVivo();
+      if (!antes && huboCaida) resincronizar();
+    } else {
+      huboCaida = true;
+      // Un corte corto (por ejemplo, al renovar el token) se arregla solo: no se muestra el cartel hasta 4 s después
+      if (!timerCaida) timerCaida = setTimeout(() => { timerCaida = null; if (!enVivo) pintarVivo(); }, 4000);
+    }
   }
   async function resincronizar() {
     if (resincronizando || !S.yo || !S.cargado) return;
@@ -714,6 +974,21 @@
       if (cola.length) Alertas.sonar(cola.some((c) => P.nivel(c, Date.now()) === "rojo"));
     }, ((window.BW_CONFIG || {}).repetirAlertaSeg || 45) * 1000);
   }
+
+  // ---------- App instalable (celular y PC) ----------
+  if ("serviceWorker" in navigator && (location.protocol === "https:" || /^(localhost|127\.0\.0\.1)$/.test(location.hostname))) {
+    window.addEventListener("load", () => { navigator.serviceWorker.register("sw.js").catch(() => {}); });
+  }
+  let pedidoInstalar = null;
+  $("btn-instalar").innerHTML = I("celular") + '<span class="txt">Instalar app</span>';
+  window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); pedidoInstalar = e; $("btn-instalar").hidden = false; });
+  window.addEventListener("appinstalled", () => { pedidoInstalar = null; $("btn-instalar").hidden = true; toast("Listo: la bandeja quedó instalada como app."); });
+  $("btn-instalar").addEventListener("click", async () => {
+    if (!pedidoInstalar) return;
+    pedidoInstalar.prompt();
+    try { await pedidoInstalar.userChoice; } catch (e) {}
+    pedidoInstalar = null; $("btn-instalar").hidden = true;
+  });
 
   // Pantalla de ingreso: un solo botón, "Entrar con cuenta Cindy"
   function mostrarLogin(error, conSesion) {

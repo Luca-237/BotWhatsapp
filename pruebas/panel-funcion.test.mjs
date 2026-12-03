@@ -128,7 +128,7 @@ test('adjunto: una imagen se sube a Meta, se manda con su pie y queda guardada',
   const img = new File([new Uint8Array([1, 2, 3])], 'propuesta.png', { type: 'image/png' });
   const r = await manejarPanel(reqArchivo({ telefono: TEL, texto: 'Así quedaría' }, img), d);
   assert.equal(r.status, 200);
-  assert.deepEqual(await r.json(), { ok: true, wamid: 'wamid.A1', media_id: '987654', tipo: 'image' });
+  assert.deepEqual(await r.json(), { ok: true, wamid: 'wamid.A1', media_id: '987654', tipo: 'image', voz: false });
   assert.equal(pedidos[0].url, 'https://graph.facebook.com/v99.0/222/media');
   assert.ok(pedidos[0].body instanceof FormData);
   assert.equal(pedidos[0].body.get('type'), 'image/png');
@@ -169,4 +169,29 @@ test('adjunto: si Meta no acepta el archivo no se manda nada', async () => {
   assert.match((await r.json()).error, /no aceptó el archivo/);
   assert.equal(pedidos.length, 1);
   assert.equal(guardados.length, 0);
+});
+
+test('nota de voz: se manda como audio con "voice": true, sin pie, y queda guardada como nota de voz', async () => {
+  const { d, guardados, pedidos } = deps({ respuestaMeta: metaMedia });
+  const ogg = new File([new Uint8Array([0x4f, 0x67, 0x67, 0x53])], 'nota-de-voz.ogg', { type: 'audio/ogg; codecs=opus' });
+  const r = await manejarPanel(reqArchivo({ telefono: TEL, texto: 'esto no va', voz: '1' }, ogg), d);
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).voz, true);
+  assert.equal(pedidos[0].body.get('type'), 'audio/ogg');
+  assert.equal(pedidos[1].body.type, 'audio');
+  assert.deepEqual(pedidos[1].body.audio, { id: '987654', voice: true });
+  assert.equal(guardados[0].tipo, 'audio');
+  assert.equal(guardados[0].texto, 'Nota de voz');
+  assert.equal(guardados[0].media_tipo, 'audio/ogg; codecs=opus');
+});
+
+test('nota de voz: si no es Ogg/Opus se rechaza; un audio común va sin "voice"', async () => {
+  const { d, pedidos } = deps({ respuestaMeta: metaMedia });
+  const m4a = new File([new Uint8Array([1, 2])], 'audio.m4a', { type: 'audio/mp4' });
+  let r = await manejarPanel(reqArchivo({ telefono: TEL, voz: '1' }, m4a), d);
+  assert.equal(r.status, 400);
+  assert.equal(pedidos.length, 0);
+  r = await manejarPanel(reqArchivo({ telefono: TEL }, m4a), d);
+  assert.equal(r.status, 200);
+  assert.deepEqual(pedidos[1].body.audio, { id: '987654' });
 });

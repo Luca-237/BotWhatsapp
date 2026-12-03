@@ -43,7 +43,12 @@
 
   function notificar(titulo, cuerpo) {
     if (!("Notification" in window) || Notification.permission !== "granted" || !document.hidden) return;
-    try { const n = new Notification(titulo, { body: cuerpo, tag: "bw-cola", renotify: true }); n.onclick = () => { window.focus(); n.close(); }; } catch (e) {}
+    const op = { body: cuerpo, tag: "bw-cola", renotify: true, icon: "iconos/icono-192.png", badge: "iconos/icono-96.png" };
+    const comun = () => { try { const n = new Notification(titulo, op); n.onclick = () => { window.focus(); n.close(); }; } catch (e) {} };
+    // En Android, Chrome solo muestra notificaciones a través del service worker
+    if (navigator.serviceWorker && navigator.serviceWorker.getRegistration) {
+      navigator.serviceWorker.getRegistration().then((r) => { if (r && r.showNotification) r.showNotification(titulo, op).catch(comun); else comun(); }).catch(comun);
+    } else comun();
   }
 
   // Título: "(2) En espera · Bandeja" alternando con el título normal mientras haya charlas sin tomar

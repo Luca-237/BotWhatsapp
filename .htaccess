@@ -12,8 +12,12 @@ RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
 RewriteCond %{REQUEST_URI} !^/panel/
 RewriteRule ^(.*)$ panel/$1 [L]
 
+AddType application/manifest+json .webmanifest
+
 <IfModule mod_headers.c>
-  <FilesMatch "\.html$">
+  <FilesMatch "\.(html|webmanifest)$|^sw\.js$">
     Header set Cache-Control "no-cache"
   </FilesMatch>
+  # El micrófono (notas de voz) y la cámara solo los usa la propia bandeja
+  Header set Permissions-Policy "microphone=(self), camera=(self)"
 </IfModule>

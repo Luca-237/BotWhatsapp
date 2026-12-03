@@ -5,6 +5,7 @@
 //  Nada sale a WhatsApp ni a la base.
 // =====================================================================
 (function () {
+  const subidos = new Map();   // archivos mandados en la demo, para poder verlos y escucharlos
   const rol = /demo=supervisor/.test(location.search) ? "supervisor" : "vendedor";
   const YO = { id: "user_yo", nombre: rol === "supervisor" ? "Mauricio" : "Julieta", usuario: rol === "supervisor" ? "mauricio" : "julieta", rol, activo: true, ultimo_ingreso: new Date().toISOString() };
   const OTRO = { id: "user_luciano", nombre: "Luciano", usuario: "luciano", rol: "vendedor", activo: true, ultimo_ingreso: new Date(Date.now() - 864e5).toISOString() };
@@ -157,18 +158,20 @@
       }, 4000);
       return { ok: true };
     },
-    async enviarArchivo(t, archivo, texto) {
+    async enviarArchivo(t, archivo, texto, voz) {
       await esperar(900);
       const c = buscar(t);
       if (c.asignado_a !== YO.id && YO.rol === "vendedor") throw new Error("Primero tomá la charla");
       const mime = (archivo.type || "").toLowerCase();
       const tipo = /^image\/(jpeg|png)$/.test(mime) ? "image" : /^video\//.test(mime) ? "video" : /^audio\//.test(mime) ? "audio" : "document";
       const media_id = String(Date.now());
-      agregarMensaje({ wamid: wid(), telefono: t, direccion: "saliente", tipo, texto: (texto || "").trim() || archivo.name, media_id, media_tipo: mime, enviado_en: new Date().toISOString(), autor: YO.id, crudo: {} });
+      subidos.set(media_id, archivo);
+      agregarMensaje({ wamid: wid(), telefono: t, direccion: "saliente", tipo, texto: voz ? "Nota de voz" : (texto || "").trim() || archivo.name, media_id, media_tipo: voz ? "audio/ogg; codecs=opus" : mime, enviado_en: new Date().toISOString(), autor: YO.id, crudo: voz ? { voz: true } : {} });
       cambiar(c, {});
       return { ok: true, media_id, tipo };
     },
-    async archivo() {
+    async archivo(id) {
+      if (subidos.has(String(id))) return URL.createObjectURL(subidos.get(String(id)));
       const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="140"><rect width="240" height="140" rx="14" fill="#1d3557"/><text x="120" y="82" text-anchor="middle" font-family="Georgia" font-size="34" fill="#fff">LOGO</text></svg>';
       return URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
     },
