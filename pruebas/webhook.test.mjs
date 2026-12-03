@@ -219,7 +219,7 @@ test('eco: no contesta estados ni con el eco apagado', async () => {
 
 // ---------- Formato argentino (lista de destinatarios del número de prueba) ----------
 test('variantes AR: 549 + 10 dígitos pasa a 54 + característica + 15 + número', () => {
-  assert.deepEqual(variantesAR('5493534093230'), ['54353154093230', '54351534093230', '54353415093230']);
+  assert.deepEqual(variantesAR('5493534000000'), ['54353154000000', '54351534000000', '54353415000000']);
   assert.deepEqual(variantesAR('5491112345678'), ['54111152345678', '54111512345678', '54111215345678']);
   assert.deepEqual(variantesAR('16315551181'), []);
   assert.deepEqual(variantesAR('541112345678'), []);
@@ -231,14 +231,14 @@ test('eco: si Meta rechaza con 131030 reintenta con el formato del 15 y guarda l
   const pedir = async (url, init) => {
     const to = JSON.parse(init.body).to;
     destinos.push(to);
-    if (to === '54353154093230') return new Response(JSON.stringify({ messages: [{ id: 'wamid.OK' }] }));
+    if (to === '54353154000000') return new Response(JSON.stringify({ messages: [{ id: 'wamid.OK' }] }));
     return new Response(JSON.stringify({ error: { message: '(#131030) Recipient phone number not in allowed list' } }), { status: 400 });
   };
   const aviso = E.texto('wamid.AR1');
-  aviso.entry[0].changes[0].value.messages[0].from = '5493534093230';
+  aviso.entry[0].changes[0].value.messages[0].from = '5493534000000';
   const r = await manejar(post(aviso), cfg({ eco: true, token: 'TK', version: 'v99.0' }), { ...b, pedir });
   assert.equal(r.status, 200);
-  assert.deepEqual(destinos, ['5493534093230', '54353154093230']);
+  assert.deepEqual(destinos, ['5493534000000', '54353154000000']);
   assert.ok(b.llamadas.flatMap(l => l.mensajes).some(m => m.direccion === 'saliente' && m.wamid === 'wamid.OK'));
 });
 
@@ -246,7 +246,7 @@ test('eco: otros errores no reintentan', async () => {
   let n = 0;
   const pedir = async () => { n++; return new Response('{"error":{"message":"(#100) otro"}}', { status: 400 }); };
   const aviso = E.texto('wamid.AR2');
-  aviso.entry[0].changes[0].value.messages[0].from = '5493534093230';
+  aviso.entry[0].changes[0].value.messages[0].from = '5493534000000';
   await manejar(post(aviso), cfg({ eco: true, token: 'TK', version: 'v99.0' }), { ...baseFalsa(), pedir });
   assert.equal(n, 1);
 });

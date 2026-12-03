@@ -1,0 +1,13 @@
+# bandeja.bagsstore.com.ar: solo se publica la carpeta panel/.
+# Todo lo demás del repo (funciones, migraciones, pruebas, guion, .git) queda inaccesible desde la web.
+Options -Indexes
+DirectoryIndex index.html
+RewriteEngine On
+RewriteCond %{REQUEST_URI} !^/panel/
+RewriteRule ^(.*)$ panel/$1 [L]
+
+<IfModule mod_headers.c>
+  <FilesMatch "\.html$">
+    Header set Cache-Control "no-cache"
+  </FilesMatch>
+</IfModule>
