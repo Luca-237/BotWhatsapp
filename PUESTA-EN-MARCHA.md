@@ -200,7 +200,7 @@ El botón **Configuración** (arriba, solo para supervisores y admins; muestra u
 
 ## Cloudinary: guardar y comprimir fotos y videos (04/12/2026)
 Se usa la misma cuenta de Cloudinary que el Panel IT (plan gratis, 25 créditos por mes compartidos entre los dos).
-- **Mandar:** la bandeja sube la foto o el video directo a Cloudinary (con barra de avance), firmado por la función `panel`. Cloudinary lo comprime para WhatsApp (fotos JPG 2048 px; videos H.264/AAC con la tasa justa para quedar bajo 16 MB, hasta 10 min) y la función lo manda. Con Cloudinary activo se aceptan videos de hasta 100 MB, incluidos los .MOV del iPhone.
+- **Mandar:** la bandeja sube la foto o el video directo a Cloudinary (con barra de avance), firmado por la función `panel`. Cloudinary lo comprime para WhatsApp (fotos JPG 2048 px; videos H.264/AAC livianos como la calidad estándar de WhatsApp: hasta 848 px (480p) y 1000 kbps, unos 4 MB cada 30 s; si el video es largo baja más para entrar en 16 MB, hasta 10 min) y la función lo manda. Con Cloudinary activo se aceptan videos de hasta 100 MB, incluidos los .MOV del iPhone.
 - **Recibir:** el webhook guarda en segundo plano una copia de cada foto, video o sticker del cliente (Meta los borra a los pocos días). La charla muestra una miniatura liviana y el visor abre la original.
 - Audios y documentos siguen yendo directo por Meta, como antes.
 - Sin los secretos, todo funciona como antes (sin Cloudinary).

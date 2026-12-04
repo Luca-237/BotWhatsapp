@@ -57,8 +57,10 @@ test('secretos: sin los tres datos de Cloudinary queda apagado; la carpeta tiene
 
 test('plan de video: el bitrate se ajusta para entrar en 16 MB y la resolución baja si hace falta', () => {
   const corto = planVideo(30);
-  assert.equal(corto.kbps, 2500);
-  assert.match(corto.transf, /^vc_h264:main,ac_aac,br_2500k,c_limit,w_1280,h_1280$/);
+  // Liviano como WhatsApp: 480p y 1000 kbps, un video de 30 s queda en unos 4 MB
+  assert.equal(corto.kbps, 1000);
+  assert.match(corto.transf, /^vc_h264:main,ac_aac,br_1000k,c_limit,w_848,h_848$/);
+  assert.ok((corto.kbps + 160) * 1000 / 8 * 30 < 4.5 * 1024 * 1024);
   const largo = planVideo(240);
   assert.ok(largo.kbps < 900 && largo.kbps >= 250);
   assert.match(largo.transf, /w_640/);
@@ -101,7 +103,7 @@ test('adjunto_nube: el video se pide comprimido a Cloudinary, se sube a Meta, se
   const r = await manejarPanel(req({ accion: 'adjunto_nube', telefono: TEL, public_id: ID, recurso: 'video', segundos: 42.3, texto: 'Así queda', nombre: 'IMG_1234.MOV' }), d);
   assert.equal(r.status, 200);
   const j = await r.json();
-  assert.equal(pedidos[0].url, 'https://res.cloudinary.com/cindy-demo/video/upload/vc_h264:main,ac_aac,br_2500k,c_limit,w_1280,h_1280/' + ID + '.mp4');
+  assert.equal(pedidos[0].url, 'https://res.cloudinary.com/cindy-demo/video/upload/vc_h264:main,ac_aac,br_1000k,c_limit,w_848,h_848/' + ID + '.mp4');
   assert.equal(pedidos[1].url, 'https://graph.facebook.com/v99.0/222/media');
   assert.equal(pedidos[1].body.get('type'), 'video/mp4');
   assert.equal(pedidos[1].body.get('file').name, 'IMG_1234.mp4');

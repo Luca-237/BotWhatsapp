@@ -159,8 +159,12 @@ export async function subirANube(n: Nube, archivo: Blob, recurso: "image" | "vid
 
 // Cómo pedirle a Cloudinary la versión que WhatsApp acepta:
 //  foto: JPG de hasta 2048 px (WhatsApp: hasta 5 MB);
-//  video: MP4 H.264 + AAC con el bitrate justo para que entre en 16 MB según lo que dura.
+//  video: MP4 H.264 + AAC liviano, como la calidad estándar de WhatsApp: hasta 848 px de lado
+//  (480p) y 1000 kbps de imagen, así un video de 30 s llega pesando unos 4 MB aunque el iPhone
+//  lo haya grabado en 4K. Si es largo, baja el bitrate (y a 640 px) para que entre en 16 MB.
 export const MAX_VIDEO_SEG = 10 * 60;
+export const VIDEO_LADO = 848;
+export const VIDEO_KBPS = 1000;
 export function planFoto(): { transf: string; ext: string; mime: string } {
   return { transf: "f_jpg,q_auto:good,c_limit,w_2048,h_2048", ext: "jpg", mime: "image/jpeg" };
 }
@@ -169,9 +173,9 @@ export function planVideo(segundos: number): { transf: string; ext: string; mime
   if (segundos > MAX_VIDEO_SEG) return { error: "El video dura más de 10 minutos: WhatsApp solo acepta 16 MB y se vería muy mal. Mandá uno más corto." };
   const presupuesto = 14.5 * 1024 * 1024 * 8 / 1000;            // kilobits que entran con margen en 16 MB
   const total = presupuesto / Math.ceil(segundos);
-  const kbps = Math.min(2500, Math.floor(total - 160));          // 160 kbps quedan para el audio y el contenedor
+  const kbps = Math.min(VIDEO_KBPS, Math.floor(total - 160));    // 160 kbps quedan para el audio y el contenedor
   if (kbps < 250) return { error: "El video es muy largo para mandarlo por WhatsApp con buena calidad. Mandá uno más corto." };
-  const lado = kbps >= 1600 ? 1280 : kbps >= 900 ? 854 : 640;
+  const lado = kbps >= 700 ? VIDEO_LADO : 640;
   return { transf: `vc_h264:main,ac_aac,br_${kbps}k,c_limit,w_${lado},h_${lado}`, ext: "mp4", mime: "video/mp4", kbps };
 }
 // Baja la versión preparada; si Cloudinary todavía la está procesando (423), espera y reintenta
