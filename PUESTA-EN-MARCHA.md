@@ -197,3 +197,17 @@ El botón **Configuración** (arriba, solo para supervisores y admins; muestra u
 - Las fotos y audios recibidos se cargan solos en la charla; los videos y documentos, al tocarlos. Visor de fotos a pantalla completa.
 - **App instalable:** `manifest.webmanifest`, `sw.js` (sin caché) e íconos en `panel/iconos/`. En Android aparece "Instalar app"; en iPhone: Compartir > Agregar a inicio. El botón "atrás" del celular vuelve a la lista.
 - Hay que volver a desplegar la función `panel` (acepta el campo `voz`) además de publicar el panel en Ferozo.
+
+## Cloudinary: guardar y comprimir fotos y videos (04/12/2026)
+Se usa la misma cuenta de Cloudinary que el Panel IT (plan gratis, 25 créditos por mes compartidos entre los dos).
+- **Mandar:** la bandeja sube la foto o el video directo a Cloudinary (con barra de avance), firmado por la función `panel`. Cloudinary lo comprime para WhatsApp (fotos JPG 2048 px; videos H.264/AAC con la tasa justa para quedar bajo 16 MB, hasta 10 min) y la función lo manda. Con Cloudinary activo se aceptan videos de hasta 100 MB, incluidos los .MOV del iPhone.
+- **Recibir:** el webhook guarda en segundo plano una copia de cada foto, video o sticker del cliente (Meta los borra a los pocos días). La charla muestra una miniatura liviana y el visor abre la original.
+- Audios y documentos siguen yendo directo por Meta, como antes.
+- Sin los secretos, todo funciona como antes (sin Cloudinary).
+
+Pasos, en este orden:
+1. Supabase del bot > Edge Functions > Secrets: `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` (los mismos del Panel IT) y opcional `CLOUDINARY_CARPETA` (por defecto `bandeja-whatsapp`).
+2. SQL Editor: correr `supabase/migrations/20261204100000_medios_nube.sql` (agrega `media_url`, `media_nube`, `media_recurso` a `wa_mensajes`). Tiene que ir antes que lo siguiente.
+3. Volver a desplegar las funciones `panel` y `whatsapp-webhook` (Verify JWT apagado en las dos).
+4. Publicar el panel en Ferozo.
+5. Probar desde un celular: mandar una foto, un video del iPhone (.MOV) y recibir una foto del cliente; en Cloudinary tienen que aparecer en `bandeja-whatsapp/salientes` y `bandeja-whatsapp/entrantes`.

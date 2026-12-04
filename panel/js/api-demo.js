@@ -170,6 +170,31 @@
       cambiar(c, {});
       return { ok: true, media_id, tipo };
     },
+    // Cloudinary simulado: la subida avanza de a poco y el archivo queda en la memoria del navegador
+    async nubeActiva() { return true; },
+    async subirNube(t, archivo, recurso, avance) {
+      for (let i = 1; i <= 10; i++) { await esperar(120); if (avance) avance(i / 10); }
+      const public_id = "demo/salientes/" + Date.now();
+      subidos.set(public_id, archivo);
+      return { public_id, url: URL.createObjectURL(archivo) };
+    },
+    async enviarNube(t, datos) {
+      await esperar(700);
+      const c = buscar(t);
+      if (c.asignado_a !== YO.id && YO.rol === "vendedor") throw new Error("Primero tomá la charla");
+      const archivo = subidos.get(datos.public_id);
+      const media_url = URL.createObjectURL(archivo);
+      const media_id = String(Date.now());
+      subidos.set(media_id, archivo);
+      agregarMensaje({ wamid: wid(), telefono: t, direccion: "saliente", tipo: datos.recurso, texto: (datos.texto || "").trim() || datos.nombre, media_id, media_tipo: datos.recurso === "image" ? "image/jpeg" : "video/mp4", media_url, media_nube: datos.public_id, media_recurso: datos.recurso, enviado_en: new Date().toISOString(), autor: YO.id, crudo: {} });
+      cambiar(c, {});
+      return { ok: true, media_id, tipo: datos.recurso, media_url };
+    },
+    async guardarNube(wamid) {
+      const m = msgs.find((x) => x.wamid === wamid);
+      if (!m) throw new Error("No existe ese mensaje");
+      return { media_url: await this.archivo(m.media_id) };
+    },
     async archivo(id) {
       if (subidos.has(String(id))) return URL.createObjectURL(subidos.get(String(id)));
       const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="140"><rect width="240" height="140" rx="14" fill="#1d3557"/><text x="120" y="82" text-anchor="middle" font-family="Georgia" font-size="34" fill="#fff">LOGO</text></svg>';

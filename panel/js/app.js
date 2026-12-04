@@ -37,7 +37,7 @@
 
   const S = {
     yo: null, vendedores: new Map(), chats: new Map(), mensajes: new Map(),
-    filtro: "cola", buscar: "", sel: null, nuevas: new Set(), enCola: new Set(), cargado: false, archivos: new Map(), entregas: new Map(), adjuntos: [], cargando: new Set(), fallidos: new Set(),
+    filtro: "cola", buscar: "", sel: null, nuevas: new Set(), enCola: new Set(), cargado: false, archivos: new Map(), entregas: new Map(), adjuntos: [], cargando: new Set(), fallidos: new Set(), nube: false,
   };
   const sup = () => S.yo && (S.yo.rol === "supervisor" || S.yo.rol === "admin");
 
@@ -285,14 +285,27 @@
   // Fotos, audios, videos y documentos dentro de la charla
   const esArchivoNombre = (t) => /\.\w{2,4}$/.test(t || "");
   function pieHtml(m) { return m.texto && !esArchivoNombre(m.texto) && m.texto !== "Nota de voz" ? `<span class="pie">${esc(m.texto)}</span>` : ""; }
+  // Fotos y videos guardados en Cloudinary: miniatura liviana para la charla y el archivo completo para verlo en grande
+  function nubeMiniatura(m) {
+    if (!m.media_url) return "";
+    const c = /^https:\/\/res\.cloudinary\.com\/([^/]+)\//.exec(m.media_url);
+    if (!c || !m.media_nube || m.media_recurso !== "image") return m.media_url;
+    return `https://res.cloudinary.com/${c[1]}/image/upload/f_auto,q_auto,c_limit,w_720,h_720/${m.media_nube}`;
+  }
+  function progresoHtml(m) {
+    if (!m._enviando || m._avance == null) return "";
+    const pct = Math.round(m._avance * 100);
+    const txt = pct < 100 ? `Subiendo ${pct} %` : m.tipo === "video" ? "Comprimiendo el video para WhatsApp…" : "Mandando…";
+    return `<span class="progreso" aria-hidden="true"><i style="width:${pct}%"></i></span><span class="progreso-txt">${txt}</span>`;
+  }
   function medioHtml(m, deCliente) {
     const mt = (m.media_tipo || "").toLowerCase();
-    const id = m.media_id, url = S.archivos.get(id);
+    const id = m.media_id, url = S.archivos.get(id) || (m.media_recurso === "image" || m.media_recurso === "video" ? nubeMiniatura(m) : "");
     const tipo = m.tipo === "sticker" ? "image" : m.tipo === "document" ? "document" : /^image\//.test(mt) ? "image"
       : /^audio\//.test(mt) || m.tipo === "audio" ? "audio" : /^video\//.test(mt) || m.tipo === "video" ? "video" : "document";
     const fallo = S.fallidos.has(id) ? `<button type="button" class="btn-sec chico" data-reintentar="${esc(id)}">Reintentar</button>` : "";
     if (tipo === "image") {
-      if (url) return `<button type="button" class="foto" data-ver="${esc(id)}" aria-label="Ver la foto en grande"><img src="${esc(url)}" alt="${deCliente ? "Foto del cliente" : "Foto enviada"}"></button>` + pieHtml(m);
+      if (url) return `<button type="button" class="foto" data-ver="${esc(m.media_url && !m._enviando ? m.media_url : url)}" aria-label="Ver la foto en grande"><img src="${esc(url)}" alt="${deCliente ? "Foto del cliente" : "Foto enviada"}"></button>` + progresoHtml(m) + pieHtml(m);
       return `<span class="foto vacia">${I("imagen")}<span>${fallo ? "No se pudo cargar la foto" : "Cargando foto…"}</span>${fallo}</span>` + pieHtml(m);
     }
     if (tipo === "audio") {
@@ -302,7 +315,7 @@
       return `<span class="audio">${cab}<span class="audio-txt">${fallo ? "No se pudo cargar el audio" : voz ? "Nota de voz…" : "Audio…"}</span>${fallo}</span>`;
     }
     if (tipo === "video") {
-      if (url) return `<video class="video" controls playsinline preload="metadata" src="${esc(url)}"></video>` + pieHtml(m);
+      if (url) return `<video class="video" controls playsinline preload="metadata" src="${esc(url)}"></video>` + progresoHtml(m) + pieHtml(m);
       return `<button type="button" class="video-tapa" data-media="${esc(id)}" data-tipo="video"${m._enviando ? " disabled" : ""}>${I("play")}<span>Ver video</span></button>` + pieHtml(m);
     }
     const nombre = String(m.texto || mt || "Archivo").replace(/^\[documento\]\s*/, "");
@@ -314,12 +327,17 @@
     const ms = S.mensajes.get(tel) || [];
     for (const m of ms) {
       if (S.cargando.size >= 3) break;
-      if (!m.media_id || m._enviando || S.archivos.has(m.media_id) || S.cargando.has(m.media_id) || S.fallidos.has(m.media_id)) continue;
-      if (!(m.tipo === "image" || m.tipo === "sticker" || m.tipo === "audio")) continue;
+      if (!m.media_id || m._enviando || m.media_url || S.archivos.has(m.media_id) || S.cargando.has(m.media_id) || S.fallidos.has(m.media_id)) continue;
+      const aNube = S.nube && (m.tipo === "image" || m.tipo === "sticker" || m.tipo === "video");
+      if (!(aNube || m.tipo === "image" || m.tipo === "sticker" || m.tipo === "audio")) continue;
       const id = m.media_id;
       S.cargando.add(id);
-      API.archivo(id)
-        .then((u) => { S.archivos.set(id, u); })
+      // Con Cloudinary: se guarda una copia (Meta los borra a los pocos días); si falla, se ve directo de Meta
+      const traer = aNube
+        ? API.guardarNube(m.wamid).then((r) => { m.media_url = r.media_url; if (r.media_nube) m.media_nube = r.media_nube; m.media_recurso = m.tipo === "video" ? "video" : "image"; })
+            .catch(() => (m.tipo === "video" ? Promise.reject(new Error("video")) : API.archivo(id).then((u) => { S.archivos.set(id, u); })))
+        : API.archivo(id).then((u) => { S.archivos.set(id, u); });
+      traer
         .catch(() => { S.fallidos.add(id); })
         .finally(() => { S.cargando.delete(id); if (S.sel === tel) pintarMensajes(false); });
     }
@@ -375,10 +393,10 @@
   $("visor-cerrar").innerHTML = I("x");
   $("visor-bajar").innerHTML = I("descargar") + "<span>Descargar</span>";
   function abrirVisor(id) {
-    const url = S.archivos.get(id); if (!url) return;
+    const url = S.archivos.get(id) || (/^(https:|blob:)/.test(id) ? id : ""); if (!url) return;
     $("visor-img").src = url;
     $("visor-bajar").href = url;
-    $("visor-bajar").download = "foto-" + id + ".jpg";
+    $("visor-bajar").download = "foto-" + new Date().toISOString().slice(0, 10) + ".jpg";
     const d = $("visor");
     if (d.showModal) d.showModal(); else d.setAttribute("open", "");
     // "Atrás" cierra la foto y deja la charla abierta
@@ -483,7 +501,7 @@
       // Una imagen pegada sin nombre propio
       if (!f.name || f.name === "image.png") f = new File([f], "imagen-" + new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-") + "." + ((f.type.split("/")[1] || "png").replace("jpeg", "jpg")), { type: f.type });
       f = Medios.normalizar(f);
-      const c = Medios.clasificar(f);
+      const c = Medios.clasificar(f, S.nube);
       if (c.error) { toast((archivos.length > 1 ? f.name + ": " : "") + c.error, true); continue; }
       if (c.tipo === "image") {
         if (!aviso && f.size > 1.5 * Medios.MB) { toast("Preparando la foto…"); aviso = true; }
@@ -566,11 +584,29 @@
     const lista = S.mensajes.get(tel) || []; lista.push(temporal); S.mensajes.set(tel, lista);
     if (S.sel === tel) pintarMensajes(true);
     try {
-      const r = await API.enviarArchivo(tel, file, a.tipo === "audio" ? "" : texto, !!a.voz);
+      let r;
+      if (S.nube && (a.tipo === "image" || a.tipo === "video")) {
+        // Sube directo a Cloudinary (con barra de avance); Cloudinary lo comprime y la función lo manda por WhatsApp
+        temporal._avance = 0;
+        let ultimo = -1;
+        const sub = await API.subirNube(tel, file, a.tipo, (x) => {
+          const pct = Math.floor(x * 100);
+          if (pct === ultimo) return;
+          ultimo = pct; temporal._avance = x;
+          if (S.sel === tel) pintarMensajes(false);
+        });
+        temporal._avance = 1;
+        if (S.sel === tel) pintarMensajes(false);
+        const segundos = a.tipo === "video" ? await Medios.duracionVideo(file) : 0;
+        r = await API.enviarNube(tel, { public_id: sub.public_id, recurso: a.tipo, segundos, texto, nombre: file.name });
+        if (r && r.media_url) { temporal.media_url = r.media_url; temporal.media_nube = r.media_nube || sub.public_id; temporal.media_recurso = a.tipo; }
+      } else {
+        r = await API.enviarArchivo(tel, file, a.tipo === "audio" ? "" : texto, !!a.voz);
+      }
       // Se sigue viendo (o escuchando) sin volver a bajarlo de Meta
       if (url && r && r.media_id) S.archivos.set(String(r.media_id), url);
       if (temporal._enviando && (S.mensajes.get(tel) || []).includes(temporal)) {
-        temporal._enviando = false;
+        temporal._enviando = false; delete temporal._avance;
         if (r && r.wamid) temporal.wamid = r.wamid;
         if (r && r.media_id) temporal.media_id = String(r.media_id);
       }
@@ -779,6 +815,14 @@
   window.addEventListener("online", () => resincronizar());
   window.addEventListener("focus", () => resincronizar());
 
+  // Un mensaje que cambió (por ejemplo, ya quedó guardada su foto o video en Cloudinary)
+  function alCambioMensaje(m) {
+    if (!m || !m.telefono) return;
+    const x = (S.mensajes.get(m.telefono) || []).find((y) => y.wamid === m.wamid);
+    if (!x || x.media_url === m.media_url) return;
+    Object.assign(x, { media_url: m.media_url, media_nube: m.media_nube, media_recurso: m.media_recurso });
+    if (S.sel === m.telefono) pintarMensajes(false);
+  }
   function alMensaje(m) {
     if (!m || !m.telefono) return;
     const lista = S.mensajes.get(m.telefono);
@@ -958,13 +1002,14 @@
     pintarSonido();
     $("lista").innerHTML = Array.from({ length: 5 }, () => '<div style="display:flex;gap:10px;padding:10px"><span class="esq" style="width:42px;height:42px;border-radius:50%"></span><span style="flex:1"><span class="esq" style="height:13px;width:60%;margin:4px 0 8px"></span><span class="esq" style="height:11px;width:85%"></span></span></div>').join("");
     try {
+      API.nubeActiva().then((v) => { S.nube = !!v; });
       (await API.vendedores()).forEach((v) => S.vendedores.set(v.id, v));
       pintarInsignia();
       for (const c of await API.chats()) { S.chats.set(c.telefono, c); if (P.enCola(c)) S.enCola.add(c.telefono); }
       S.cargado = true;
       pintarLista();
     } catch (e) { toast(e.message, true); }
-    API.escuchar({ chat: (c) => c && c.telefono && refrescarChat(c.telefono), mensaje: alMensaje, vendedor: alVendedor,
+    API.escuchar({ chat: (c) => c && c.telefono && refrescarChat(c.telefono), mensaje: alMensaje, vendedor: alVendedor, cambio: alCambioMensaje,
       entrega: (e) => { if (registrarEntrega(e) && S.sel && (S.mensajes.get(S.sel) || []).some((m) => m.wamid === e.wamid)) pintarMensajes(false); }, estado: alEstadoVivo });
     if (!API.demo) setInterval(() => { latidos++; if (!enVivo || latidos % 4 === 0) resincronizar(); }, 15000);
     // Contadores de espera y alerta repetida mientras haya charlas sin tomar

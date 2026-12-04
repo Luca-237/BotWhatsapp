@@ -17,6 +17,12 @@
 //  Secretos (los mismos del webhook, son de todo el proyecto): WA_TOKEN, WA_GRAPH_VERSION y,
 //  opcional, WA_PHONE_NUMBER_ID. "Verify JWT" APAGADO: el token de Clerk no lo valida el gateway.
 //  Archivo independiente (no importa nada de otras funciones) para pegarlo tal cual en el editor.
+//  Con Cloudinary configurado (ver más abajo), además:
+//    { accion: "nube_estado" }                                   -> { activo }
+//    { accion: "firma", telefono, recurso: image|video }         -> datos para subir directo a Cloudinary
+//    { accion: "adjunto_nube", telefono, public_id, recurso, segundos, texto, nombre }
+//        Cloudinary lo comprime (foto JPG 2048 px; video MP4 H.264 que entra en 16 MB) y se manda por WhatsApp.
+//    { accion: "guardar_nube", wamid }                           -> guarda en Cloudinary la foto o el video del cliente
 // =====================================================================
 
 const CORS = {
@@ -41,6 +47,11 @@ export type DepsPanel = {
   pedir?: typeof fetch;
   cfg: { token: string; version: string; phoneNumberId: string };
   ahora?: () => number;
+  // Cloudinary (opcional): guardar y comprimir fotos y videos
+  nube?: Nube | null;
+  mensaje?: (wamid: string) => Promise<{ wamid: string; tipo: string; media_id: string | null; media_tipo: string | null; media_url: string | null } | null>;
+  guardarMedio?: (wamid: string, campos: Obj) => Promise<void>;
+  esperar?: (ms: number) => Promise<unknown>;
 };
 
 const json = (cuerpo: unknown, status = 200) =>
@@ -107,6 +118,84 @@ async function subirArchivo(d: DepsPanel, numero: string, archivo: Blob, nombre:
   const j: Obj = await r.json().catch(() => ({}));
   if (!r.ok || !j.id) throw new Error(`Meta no aceptó el archivo (${r.status}): ${j?.error?.message ?? "sin detalle"}`);
   return String(j.id);
+}
+
+// ---------- Cloudinary: fotos y videos guardados y comprimidos ----------
+// La misma cuenta que usa el Panel IT. Las claves viven solo como secretos de la función:
+//   CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET y CLOUDINARY_CARPETA (opcional, "bandeja-whatsapp").
+// Sin esos secretos todo sigue funcionando como antes (directo a WhatsApp, sin guardar copia).
+export type Nube = { cloud: string; key: string; secret: string; carpeta: string };
+export function leerNube(g: (n: string) => string | undefined | null): Nube | null {
+  const v = (n: string) => String(g(n) ?? "").trim();
+  const cloud = v("CLOUDINARY_CLOUD_NAME"), key = v("CLOUDINARY_API_KEY"), secret = v("CLOUDINARY_API_SECRET");
+  if (!cloud || !key || !secret) return null;
+  return { cloud, key, secret, carpeta: v("CLOUDINARY_CARPETA").replace(/^\/+|\/+$/g, "") || "bandeja-whatsapp" };
+}
+// Firma de Cloudinary: parámetros ordenados "a=1&b=2" + secret, en SHA-1 (hexadecimal)
+export async function firmaNube(params: Record<string, string | number>, secret: string): Promise<string> {
+  const base = Object.keys(params).filter((k) => params[k] !== "" && params[k] != null).sort().map((k) => `${k}=${params[k]}`).join("&") + secret;
+  const h = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(base));
+  return Array.from(new Uint8Array(h)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+export const idNube = () => crypto.randomUUID().replace(/-/g, "");
+export const urlNube = (n: { cloud: string }, recurso: string, transf: string, publicId: string, ext: string) =>
+  `https://res.cloudinary.com/${n.cloud}/${recurso}/upload/${transf ? transf + "/" : ""}${publicId}.${ext}`;
+
+// Sube un archivo desde la función (firmado) y devuelve su dirección
+export async function subirANube(n: Nube, archivo: Blob, recurso: "image" | "video", publicId: string, pedir: typeof fetch = fetch, ahora = Date.now()) {
+  const timestamp = Math.floor(ahora / 1000);
+  const fd = new FormData();
+  fd.append("file", archivo);
+  fd.append("api_key", n.key);
+  fd.append("public_id", publicId);
+  fd.append("timestamp", String(timestamp));
+  fd.append("signature", await firmaNube({ public_id: publicId, timestamp }, n.secret));
+  const r = await pedir(`https://api.cloudinary.com/v1_1/${n.cloud}/${recurso}/upload`, { method: "POST", body: fd });
+  // deno-lint-ignore no-explicit-any
+  const j: any = await r.json().catch(() => ({}));
+  if (!r.ok || !j.secure_url) throw new Error(`Cloudinary no aceptó el archivo (${r.status}): ${j?.error?.message ?? "sin detalle"}`);
+  return { url: String(j.secure_url), publicId: String(j.public_id ?? publicId), recurso };
+}
+
+// Cómo pedirle a Cloudinary la versión que WhatsApp acepta:
+//  foto: JPG de hasta 2048 px (WhatsApp: hasta 5 MB);
+//  video: MP4 H.264 + AAC con el bitrate justo para que entre en 16 MB según lo que dura.
+export const MAX_VIDEO_SEG = 10 * 60;
+export function planFoto(): { transf: string; ext: string; mime: string } {
+  return { transf: "f_jpg,q_auto:good,c_limit,w_2048,h_2048", ext: "jpg", mime: "image/jpeg" };
+}
+export function planVideo(segundos: number): { transf: string; ext: string; mime: string; kbps: number } | { error: string } {
+  if (!(segundos > 0)) return { error: "No se sabe cuánto dura el video" };
+  if (segundos > MAX_VIDEO_SEG) return { error: "El video dura más de 10 minutos: WhatsApp solo acepta 16 MB y se vería muy mal. Mandá uno más corto." };
+  const presupuesto = 14.5 * 1024 * 1024 * 8 / 1000;            // kilobits que entran con margen en 16 MB
+  const total = presupuesto / Math.ceil(segundos);
+  const kbps = Math.min(2500, Math.floor(total - 160));          // 160 kbps quedan para el audio y el contenedor
+  if (kbps < 250) return { error: "El video es muy largo para mandarlo por WhatsApp con buena calidad. Mandá uno más corto." };
+  const lado = kbps >= 1600 ? 1280 : kbps >= 900 ? 854 : 640;
+  return { transf: `vc_h264:main,ac_aac,br_${kbps}k,c_limit,w_${lado},h_${lado}`, ext: "mp4", mime: "video/mp4", kbps };
+}
+// Baja la versión preparada; si Cloudinary todavía la está procesando (423), espera y reintenta
+export async function bajarDeNube(url: string, pedir: typeof fetch = fetch, esperar = (ms: number) => new Promise((r) => setTimeout(r, ms)), intentos = 18): Promise<Blob> {
+  for (let i = 0; i < intentos; i++) {
+    const r = await pedir(url);
+    if (r.status === 423) { await esperar(5000); continue; }
+    if (!r.ok) throw new Error(`Cloudinary no pudo preparar el archivo (${r.status}${r.headers.get("x-cld-error") ? ": " + r.headers.get("x-cld-error") : ""})`);
+    return await r.blob();
+  }
+  throw new Error("Cloudinary tardó demasiado en preparar el video. Probá de nuevo en un minuto.");
+}
+
+// Baja un archivo de Meta y lo guarda en Cloudinary
+export async function copiarDeMetaANube(cfg: { token: string; version: string }, nube: Nube, mediaId: string, recurso: "image" | "video", pedir: typeof fetch = fetch) {
+  const auth = { Authorization: `Bearer ${cfg.token}` };
+  const info = await pedir(`https://graph.facebook.com/${cfg.version}/${mediaId}`, { headers: auth });
+  // deno-lint-ignore no-explicit-any
+  const j: any = await info.json().catch(() => ({}));
+  if (!info.ok || !j.url) throw new Error("Meta ya no tiene ese archivo");
+  const arch = await pedir(j.url, { headers: auth });
+  if (!arch.ok) throw new Error("No se pudo bajar el archivo de Meta");
+  const datos = await arch.blob();
+  return await subirANube(nube, new Blob([datos], { type: j.mime_type ?? datos.type }), recurso, `${nube.carpeta}/entrantes/${idNube()}`, pedir);
 }
 
 export async function manejarPanel(req: Request, d: DepsPanel): Promise<Response> {
@@ -201,6 +290,75 @@ export async function manejarPanel(req: Request, d: DepsPanel): Promise<Response
     return json({ ok: true, wamid, media_id: mediaId, tipo: t.tipo, voz });
   }
 
+  // ---------- Cloudinary ----------
+  const nube = d.nube ?? null;
+  if (body.accion === "nube_estado") return json({ activo: !!nube });
+
+  // Firma para que el navegador suba la foto o el video directo a Cloudinary (sin pasar por acá)
+  if (body.accion === "firma") {
+    if (!nube) return json({ error: "Cloudinary no está configurado" }, 503);
+    const recurso = body.recurso === "video" ? "video" : body.recurso === "image" ? "image" : "";
+    if (!recurso) return json({ error: "Tipo de archivo inválido" }, 400);
+    const ok = await puedeEscribir(String(body.telefono ?? ""));
+    if ("error" in ok) return ok.error;
+    const public_id = `${nube.carpeta}/salientes/${idNube()}`;
+    const timestamp = Math.floor(ok.ahora / 1000);
+    return json({
+      url: `https://api.cloudinary.com/v1_1/${nube.cloud}/${recurso}/upload`, api_key: nube.key, public_id, timestamp,
+      signature: await firmaNube({ public_id, timestamp }, nube.secret),
+    });
+  }
+
+  // Manda al cliente una foto o un video que ya está en Cloudinary, en la versión que acepta WhatsApp
+  if (body.accion === "adjunto_nube") {
+    if (!nube) return json({ error: "Cloudinary no está configurado" }, 503);
+    const telefono = String(body.telefono ?? "");
+    const pie = String(body.texto ?? "").trim();
+    const publicId = String(body.public_id ?? "");
+    const recurso = body.recurso === "video" ? "video" : body.recurso === "image" ? "image" : "";
+    const nombre = String(body.nombre ?? "archivo").replace(/[\\/\r\n]/g, "_").slice(0, 120);
+    const propio = new RegExp("^" + nube.carpeta.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "/salientes/[a-f0-9]{32}$");
+    if (!recurso || !propio.test(publicId)) return json({ error: "Archivo inválido" }, 400);
+    if (pie.length > MAX_PIE) return json({ error: "El texto que acompaña al archivo es demasiado largo (máximo 1.024 caracteres)" }, 400);
+    const plan = recurso === "image" ? planFoto() : planVideo(Number(body.segundos));
+    if ("error" in plan) return json({ error: plan.error }, 400);
+    const ok = await puedeEscribir(telefono);
+    if ("error" in ok) return ok.error;
+    const url = urlNube(nube, recurso, plan.transf, publicId, plan.ext);
+    let mediaId: string, wamid: string | null;
+    try {
+      const listo = await bajarDeNube(url, pedir, d.esperar as never);
+      if (listo.size > (recurso === "image" ? 5 : 16) * MB) return json({ error: `Quedó en ${(listo.size / MB).toFixed(1)} MB y WhatsApp no lo acepta. Probá con uno más corto.` }, 413);
+      const nombreFinal = nombre.replace(/\.[^.]*$/, "") + "." + plan.ext;
+      mediaId = await subirArchivo(d, ok.numero, listo, nombreFinal, plan.mime);
+      const tipo = recurso === "image" ? "image" : "video";
+      wamid = await enviarMensaje(d, ok.numero, telefono, () => ({ type: tipo, [tipo]: pie ? { id: mediaId, caption: pie } : { id: mediaId } }));
+    } catch (e) { return json({ error: e instanceof Error ? e.message : String(e) }, 502); }
+    if (wamid) {
+      await d.guardarSaliente({
+        wamid, telefono, direccion: "saliente", tipo: recurso, texto: pie || nombre, media_id: mediaId, media_tipo: plan.mime,
+        media_url: url, media_nube: publicId, media_recurso: recurso,
+        enviado_en: new Date(ok.ahora).toISOString(), numero_negocio: ok.numero, autor: yo.id, crudo: { archivo: nombre, pie, nube: true },
+      });
+    }
+    return json({ ok: true, wamid, media_id: mediaId, tipo: recurso, media_url: url, media_nube: publicId });
+  }
+
+  // Guarda en Cloudinary una foto o un video que mandó el cliente (Meta los borra a los pocos días)
+  if (body.accion === "guardar_nube") {
+    if (!nube || !d.mensaje || !d.guardarMedio) return json({ error: "Cloudinary no está configurado" }, 503);
+    const m = await d.mensaje(String(body.wamid ?? ""));
+    if (!m) return json({ error: "No existe ese mensaje" }, 404);
+    if (m.media_url) return json({ media_url: m.media_url });
+    const recurso = m.tipo === "video" ? "video" : m.tipo === "image" || m.tipo === "sticker" ? "image" : "";
+    if (!recurso || !m.media_id) return json({ error: "Ese mensaje no tiene foto ni video" }, 400);
+    try {
+      const copia = await copiarDeMetaANube(d.cfg, nube, m.media_id, recurso, pedir);
+      await d.guardarMedio(m.wamid, { media_url: copia.url, media_nube: copia.publicId, media_recurso: recurso });
+      return json({ media_url: copia.url, media_nube: copia.publicId });
+    } catch (e) { return json({ error: e instanceof Error ? e.message : String(e) }, 502); }
+  }
+
   if (body.accion === "archivo") {
     const id = String(body.media_id ?? "");
     if (!/^\d+$/.test(id)) return json({ error: "Archivo inválido" }, 400);
@@ -236,6 +394,15 @@ if (D && D.serve) {
       const sb = await base();
       return await manejarPanel(req, {
         cfg: { token: g("WA_TOKEN"), version: g("WA_GRAPH_VERSION"), phoneNumberId: g("WA_PHONE_NUMBER_ID") },
+        nube: leerNube(g),
+        mensaje: async (wamid) => {
+          const { data } = await sb.from("wa_mensajes").select("wamid, tipo, media_id, media_tipo, media_url").eq("wamid", wamid).maybeSingle();
+          return data ?? null;
+        },
+        guardarMedio: async (wamid, campos) => {
+          const { error } = await sb.from("wa_mensajes").update(campos).eq("wamid", wamid);
+          if (error) throw new Error(error.message);
+        },
         // Quién llama: la base valida el token de la cuenta Cindy (Third Party Auth -> Clerk)
         vendedor: async (jwt) => {
           const { createClient } = await import("jsr:@supabase/supabase-js@2");

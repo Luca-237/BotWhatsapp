@@ -56,7 +56,8 @@
   }
 
   // Qué hacer con un archivo: { tipo, error }. tipo: image | video | audio | document
-  function clasificar(f) {
+  // nube = true cuando Cloudinary está configurado: los videos se comprimen allá (MOV del iPhone y hasta 100 MB)
+  function clasificar(f, nube) {
     const t = (f.type || "").toLowerCase(), n = f.name || "";
     if (!f.size) return { error: "El archivo está vacío." };
     if (/^image\//.test(t)) {
@@ -64,6 +65,9 @@
       return { tipo: "image" };
     }
     if (/^video\//.test(t)) {
+      if (nube) {
+        return f.size <= 100 * MB ? { tipo: "video" } : { error: `El video pesa ${(f.size / MB).toFixed(0)} MB: se pueden mandar hasta 100 MB. Grabalo más corto.` };
+      }
       if (!/^video\/(mp4|3gpp)$/.test(t)) {
         return { error: t === "video/quicktime"
           ? "Ese video es .MOV (iPhone) y WhatsApp solo acepta MP4. En el iPhone: Ajustes > Cámara > Formatos > Más compatible, o mandalo desde la app de WhatsApp."
@@ -90,5 +94,19 @@
     return nuevo ? new File([f], n, { type: nuevo }) : f;
   }
 
-  window.Medios = { prepararImagen, clasificar, normalizar, MB };
+  // Cuánto dura un video (para que Cloudinary lo comprima justo para WhatsApp)
+  function duracionVideo(f) {
+    return new Promise((ok) => {
+      const v = document.createElement("video");
+      const url = URL.createObjectURL(f);
+      const fin = (n) => { URL.revokeObjectURL(url); ok(Number.isFinite(n) && n > 0 ? n : 0); };
+      v.preload = "metadata"; v.muted = true;
+      v.onloadedmetadata = () => fin(v.duration);
+      v.onerror = () => fin(0);
+      setTimeout(() => fin(v.duration), 8000);
+      v.src = url;
+    });
+  }
+
+  window.Medios = { prepararImagen, clasificar, normalizar, duracionVideo, MB };
 })();

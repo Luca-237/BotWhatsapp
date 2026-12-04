@@ -396,3 +396,8 @@ body:has(#adjunto:not([hidden])) .toast { bottom:170px; }
 /* Con la muesca del iPhone, la barra crece lo que ocupa la muesca */
 .app { grid-template-rows:calc(var(--barra-alto) + env(safe-area-inset-top)) minmax(0, 1fr); }
 .barra { padding-top:env(safe-area-inset-top); }
+
+/* Subida a Cloudinary: barra de avance dentro de la burbuja */
+.progreso { display:block; height:4px; margin-top:6px; border-radius:2px; background:var(--linea); overflow:hidden; }
+.progreso i { display:block; height:100%; background:var(--naranja); transition:width 120ms linear; }
+.progreso-txt { display:block; margin-top:4px; font-size:12px; color:var(--muted); }

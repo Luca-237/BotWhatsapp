@@ -20,6 +20,17 @@
   }
   function chequear({ data, error }) { if (error) throw new Error(mensaje(error)); return data; }
 
+  // Llama a la función "panel" con un pedido JSON y devuelve la respuesta o un error entendible
+  async function panel(cuerpo) {
+    const { data, error } = await sb.functions.invoke("panel", { body: cuerpo });
+    if (error) {
+      let m = error.message;
+      try { const j = await error.context.json(); if (j && j.error) m = j.error; } catch (e) {}
+      throw new Error(mensaje(m));
+    }
+    if (data && data.error) throw new Error(data.error);
+    return data;
+  }
   const API = {
     demo: false,
     configurado() { return /^https:\/\/\S+$/.test(C().supabaseUrl || "") && (C().supabaseKey || "").length > 20; },
@@ -50,7 +61,7 @@
     },
     async chat(telefono) { return chequear(await sb.from("wa_chats_panel").select("*").eq("telefono", telefono).maybeSingle()); },
     async mensajes(telefono) {
-      return chequear(await sb.from("wa_mensajes").select("wamid, telefono, direccion, tipo, texto, opcion_id, media_id, media_tipo, enviado_en, autor, crudo")
+      return chequear(await sb.from("wa_mensajes").select("wamid, telefono, direccion, tipo, texto, opcion_id, media_id, media_tipo, media_url, media_nube, media_recurso, enviado_en, autor, crudo")
         .eq("telefono", telefono).order("enviado_en", { ascending: true }).limit(1000));
     },
     // Estados de los mensajes que salieron (enviado, entregado, leído, fallido), por wamid
@@ -75,16 +86,35 @@
     async tomar(t) { return chequear(await sb.rpc("wa_tomar", { p_telefono: t })); },
     async soltar(t) { return chequear(await sb.rpc("wa_soltar", { p_telefono: t })); },
     async cerrar(t) { return chequear(await sb.rpc("wa_cerrar", { p_telefono: t })); },
-    async enviar(telefono, texto) {
-      const { data, error } = await sb.functions.invoke("panel", { body: { accion: "enviar", telefono, texto } });
-      if (error) {
-        let m = error.message;
-        try { const j = await error.context.json(); if (j && j.error) m = j.error; } catch (e) {}
-        throw new Error(mensaje(m));
-      }
-      if (data && data.error) throw new Error(data.error);
-      return data;
+    async enviar(telefono, texto) { return await panel({ accion: "enviar", telefono, texto }); },
+    // ---------- Cloudinary: fotos y videos guardados y comprimidos ----------
+    async nubeActiva() { try { return !!(await panel({ accion: "nube_estado" })).activo; } catch (e) { return false; } },
+    // Sube la foto o el video directo a Cloudinary (con firma de la función), avisando el avance de 0 a 1
+    async subirNube(telefono, archivo, recurso, avance) {
+      const f = await panel({ accion: "firma", telefono, recurso });
+      const fd = new FormData();
+      fd.append("file", archivo);
+      fd.append("api_key", f.api_key);
+      fd.append("public_id", f.public_id);
+      fd.append("timestamp", String(f.timestamp));
+      fd.append("signature", f.signature);
+      return await new Promise((ok, mal) => {
+        const x = new XMLHttpRequest();
+        x.open("POST", f.url);
+        x.upload.onprogress = (e) => { if (e.lengthComputable && avance) avance(e.loaded / e.total); };
+        x.onload = () => {
+          let j = {}; try { j = JSON.parse(x.responseText); } catch (e) {}
+          if (x.status >= 200 && x.status < 300 && j.public_id) ok({ public_id: j.public_id, url: j.secure_url });
+          else mal(new Error("Cloudinary no aceptó el archivo" + (j.error && j.error.message ? ": " + j.error.message : "")));
+        };
+        x.onerror = () => mal(new Error("No se pudo subir el archivo: revisá la conexión"));
+        x.send(fd);
+      });
     },
+    // Le pide a la función que lo mande por WhatsApp (Cloudinary lo comprime antes)
+    async enviarNube(telefono, datos) { return await panel(Object.assign({ accion: "adjunto_nube", telefono }, datos)); },
+    // Guarda en Cloudinary la foto o el video que mandó el cliente y devuelve su dirección
+    async guardarNube(wamid) { return await panel({ accion: "guardar_nube", wamid }); },
     // Manda un archivo (imagen, PDF, etc.) al cliente, con un texto opcional al pie
     // voz = true: se manda como nota de voz de WhatsApp (el archivo tiene que ser Ogg/Opus)
     async enviarArchivo(telefono, archivo, texto, voz) {
@@ -121,7 +151,7 @@
     // con esa unión inicial la base no manda ningún evento (las tablas solo las ven las cuentas activas). Por eso el token
     // se carga ANTES de unirse. Si el canal se cae o el token vence, se vuelve a unir solo con un token nuevo.
     // Devuelve una función para dejar de escuchar.
-    escuchar({ chat, mensaje, entrega, vendedor, estado }) {
+    escuchar({ chat, mensaje, entrega, vendedor, estado, cambio }) {
       let canal = null, parado = false, intentos = 0, timer = null;
       const avisar = (s) => { try { estado && estado(s); } catch (e) {} };
       async function conectar() {
@@ -135,6 +165,7 @@
           .on("postgres_changes", { event: "INSERT", schema: "public", table: "wa_estados" }, (p) => entrega && entrega(p.new))
           .on("postgres_changes", { event: "*", schema: "public", table: "wa_chats" }, (p) => chat && chat(p.new && p.new.telefono ? p.new : p.old))
           .on("postgres_changes", { event: "INSERT", schema: "public", table: "wa_mensajes" }, (p) => mensaje && mensaje(p.new))
+          .on("postgres_changes", { event: "UPDATE", schema: "public", table: "wa_mensajes" }, (p) => cambio && cambio(p.new))
           .on("postgres_changes", { event: "*", schema: "public", table: "wa_vendedores" }, (p) => {
             const v = p.new && p.new.clerk_id ? p.new : p.old;
             if (vendedor && v && v.clerk_id) vendedor({ id: v.clerk_id, nombre: v.nombre || v.usuario, usuario: v.usuario, rol: v.rol, activo: v.activo, ultimo_ingreso: v.ultimo_ingreso }, p.eventType);

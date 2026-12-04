@@ -61,6 +61,8 @@ export type Deps = {
   guardarChat?: (telefono: string, chat: EstadoChat) => Promise<void>;
   leerGuion?: () => Promise<string | null>;
   log?: (...datos: unknown[]) => void;
+  // Guarda en Cloudinary (en segundo plano) las fotos y videos nuevos de los clientes
+  copiarMedio?: (m: MensajeWA) => void;
 };
 
 // deno-lint-ignore no-explicit-any
@@ -594,6 +596,13 @@ export async function manejar(req: Request, cfg: Config, deps: Deps): Promise<Re
     return respuesta("No se pudo guardar", 500); // Meta reintenta; los duplicados se descartan
   }
   log(`guardado: ${mensajes.length} mensajes (${nuevos.length} nuevos), ${estados.length} estados`);
+  if (deps.copiarMedio) {
+    for (const m of mensajes) {
+      if (m.media_id && nuevos.includes(m.wamid) && (m.tipo === "image" || m.tipo === "video" || m.tipo === "sticker")) {
+        try { deps.copiarMedio(m); } catch (e) { log("no se pudo copiar a Cloudinary:", e instanceof Error ? e.message : String(e)); }
+      }
+    }
+  }
 
   // Manda una lista de mensajes en orden y los guarda como salientes
   const enviar = async (m: MensajeWA, salidas: Salida[]) => {
@@ -631,6 +640,56 @@ export async function manejar(req: Request, cfg: Config, deps: Deps): Promise<Re
     }
   }
   return respuesta("ok");
+}
+
+// ---------- Cloudinary: fotos y videos guardados y comprimidos ----------
+// La misma cuenta que usa el Panel IT. Las claves viven solo como secretos de la función:
+//   CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET y CLOUDINARY_CARPETA (opcional, "bandeja-whatsapp").
+// Sin esos secretos todo sigue funcionando como antes (directo a WhatsApp, sin guardar copia).
+export type Nube = { cloud: string; key: string; secret: string; carpeta: string };
+export function leerNube(g: (n: string) => string | undefined | null): Nube | null {
+  const v = (n: string) => String(g(n) ?? "").trim();
+  const cloud = v("CLOUDINARY_CLOUD_NAME"), key = v("CLOUDINARY_API_KEY"), secret = v("CLOUDINARY_API_SECRET");
+  if (!cloud || !key || !secret) return null;
+  return { cloud, key, secret, carpeta: v("CLOUDINARY_CARPETA").replace(/^\/+|\/+$/g, "") || "bandeja-whatsapp" };
+}
+// Firma de Cloudinary: parámetros ordenados "a=1&b=2" + secret, en SHA-1 (hexadecimal)
+export async function firmaNube(params: Record<string, string | number>, secret: string): Promise<string> {
+  const base = Object.keys(params).filter((k) => params[k] !== "" && params[k] != null).sort().map((k) => `${k}=${params[k]}`).join("&") + secret;
+  const h = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(base));
+  return Array.from(new Uint8Array(h)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+export const idNube = () => crypto.randomUUID().replace(/-/g, "");
+export const urlNube = (n: { cloud: string }, recurso: string, transf: string, publicId: string, ext: string) =>
+  `https://res.cloudinary.com/${n.cloud}/${recurso}/upload/${transf ? transf + "/" : ""}${publicId}.${ext}`;
+
+// Sube un archivo desde la función (firmado) y devuelve su dirección
+export async function subirANube(n: Nube, archivo: Blob, recurso: "image" | "video", publicId: string, pedir: typeof fetch = fetch, ahora = Date.now()) {
+  const timestamp = Math.floor(ahora / 1000);
+  const fd = new FormData();
+  fd.append("file", archivo);
+  fd.append("api_key", n.key);
+  fd.append("public_id", publicId);
+  fd.append("timestamp", String(timestamp));
+  fd.append("signature", await firmaNube({ public_id: publicId, timestamp }, n.secret));
+  const r = await pedir(`https://api.cloudinary.com/v1_1/${n.cloud}/${recurso}/upload`, { method: "POST", body: fd });
+  // deno-lint-ignore no-explicit-any
+  const j: any = await r.json().catch(() => ({}));
+  if (!r.ok || !j.secure_url) throw new Error(`Cloudinary no aceptó el archivo (${r.status}): ${j?.error?.message ?? "sin detalle"}`);
+  return { url: String(j.secure_url), publicId: String(j.public_id ?? publicId), recurso };
+}
+
+// Baja un archivo de Meta y lo guarda en Cloudinary
+export async function copiarDeMetaANube(cfg: { token: string; version: string }, nube: Nube, mediaId: string, recurso: "image" | "video", pedir: typeof fetch = fetch) {
+  const auth = { Authorization: `Bearer ${cfg.token}` };
+  const info = await pedir(`https://graph.facebook.com/${cfg.version}/${mediaId}`, { headers: auth });
+  // deno-lint-ignore no-explicit-any
+  const j: any = await info.json().catch(() => ({}));
+  if (!info.ok || !j.url) throw new Error("Meta ya no tiene ese archivo");
+  const arch = await pedir(j.url, { headers: auth });
+  if (!arch.ok) throw new Error("No se pudo bajar el archivo de Meta");
+  const datos = await arch.blob();
+  return await subirANube(nube, new Blob([datos], { type: j.mime_type ?? datos.type }), recurso, `${nube.carpeta}/entrantes/${idNube()}`, pedir);
 }
 
 // ---------- Servidor (solo en Supabase; en la PC se importan las funciones de arriba para probarlas) ----------
@@ -673,6 +732,25 @@ if (D && D.serve) {
         return await r.text();
       },
       log: (...datos) => console.log("[whatsapp-webhook]", ...datos),
+      copiarMedio: (() => {
+        const nube = leerNube((n) => D.env.get(n));
+        if (!nube) return undefined;
+        return (m: MensajeWA) => {
+          const tarea = (async () => {
+            try {
+              const recurso = m.tipo === "video" ? "video" : "image";
+              const copia = await copiarDeMetaANube(leerConfig((n) => D.env.get(n)), nube, m.media_id as string, recurso);
+              const { error } = await (await base()).from("wa_mensajes")
+                .update({ media_url: copia.url, media_nube: copia.publicId, media_recurso: recurso }).eq("wamid", m.wamid);
+              if (error) throw new Error(error.message);
+            } catch (e) { console.log("[whatsapp-webhook] no se pudo guardar en Cloudinary:", e instanceof Error ? e.message : String(e)); }
+          })();
+          // Que la función no se apague antes de terminar la copia
+          // deno-lint-ignore no-explicit-any
+          const er = (globalThis as any).EdgeRuntime;
+          if (er && er.waitUntil) er.waitUntil(tarea);
+        };
+      })(),
     })
   );
 }

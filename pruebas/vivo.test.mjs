@@ -47,7 +47,9 @@ test('tiempo real: el token se carga antes de unirse al canal y se escuchan las 
   const parar = API.escuchar({ estado: (s) => estados.push(s) });
   await esperar(20);
   assert.deepEqual(log, ['setAuth', 'subscribe ' + canales[0].nombre]);
-  assert.deepEqual(canales[0].enlaces.map((e) => e.filtro.table).sort(), ['wa_chats', 'wa_estados', 'wa_mensajes', 'wa_vendedores']);
+  assert.deepEqual([...new Set(canales[0].enlaces.map((e) => e.filtro.table))].sort(), ['wa_chats', 'wa_estados', 'wa_mensajes', 'wa_vendedores']);
+  // Mensajes: los nuevos y los cambios (cuando su foto o video queda guardado en Cloudinary)
+  assert.deepEqual(canales[0].enlaces.filter((e) => e.filtro.table === 'wa_mensajes').map((e) => e.filtro.event).sort(), ['INSERT', 'UPDATE']);
   canales[0].estadoCb('SUBSCRIBED');
   assert.deepEqual(estados, ['SUBSCRIBED']);
   parar();
@@ -60,8 +62,8 @@ test('tiempo real: los eventos llegan a cada manejador', async () => {
     mensaje: (m) => (visto.mensaje = m), chat: (c) => (visto.chat = c), entrega: (e) => (visto.entrega = e), vendedor: (v, t) => (visto.vendedor = [v, t]),
   });
   await esperar(20);
-  const por = (tabla) => canales[0].enlaces.find((e) => e.filtro.table === tabla).cb;
-  por('wa_mensajes')({ new: { wamid: 'w1', telefono: '549' } });
+  const por = (tabla, ev) => canales[0].enlaces.find((e) => e.filtro.table === tabla && (!ev || e.filtro.event === ev)).cb;
+  por('wa_mensajes', 'INSERT')({ new: { wamid: 'w1', telefono: '549' } });
   por('wa_chats')({ new: { telefono: '549', estado: 'humano' } });
   por('wa_estados')({ new: { wamid: 'w1', estado: 'read' } });
   por('wa_vendedores')({ eventType: 'INSERT', new: { clerk_id: 'user_x', nombre: 'Ana', usuario: 'ana', rol: 'vendedor', activo: false } });
