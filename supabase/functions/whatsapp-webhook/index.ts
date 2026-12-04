@@ -263,19 +263,16 @@ async function enviarConReintento(cfg: CfgEnvio, para: string, s: Salida, pedir?
 // Opciones de cada pregunta: el id es fijo (lo usa la lógica); el texto sale del guion, en el mismo orden
 export const IDS: Record<string, string[]> = {
   "para quien": ["pq_empresa", "pq_revender", "pq_mi"],
-  "ocasion": ["oc_empleados", "oc_clientes", "oc_evento", "oc_fin_anio", "oc_otra"],
   "productos": ["pr_valijas", "pr_mochilas", "pr_termicos", "pr_accesorios", "pr_gorros", "pr_no_se"],
-  "algo mas": ["ex_no"],
-  "cantidad": ["ca_20", "ca_50", "ca_200", "ca_1000", "ca_mas"],
-  "fecha": ["fe_mes", "fe_1_2", "fe_sin"],
+  "productos: sumar otro": ["pr_listo"],
   "logo": ["lo_ahora", "lo_despues", "lo_no"],
 };
-const LISTAS = new Set(["ocasion", "productos", "cantidad"]); // el resto son botones
+const LISTAS = new Set(["productos", "productos: sumar otro"]); // el resto son botones (Cantidad y Fecha se escriben libres)
 
 // Todas las secciones que tiene que tener el guion (título sin tildes ni mayúsculas)
 const SECCIONES = [
-  "saludo", "para quien", "respuesta para revender", "respuesta para mi", "empresa", "ciudad", "ocasion",
-  "catalogo", "productos", "algo mas", "cantidad", "fecha", "logo", "logo: esperando el archivo",
+  "saludo", "para quien", "respuesta para revender", "respuesta para mi", "empresa", "ciudad",
+  "catalogo", "productos", "productos: sumar otro", "cantidad", "fecha", "logo", "logo: esperando el archivo",
   "logo: recibido", "logo: lo manda despues", "logo: no tiene", "logo: todavia no llego", "condiciones",
   "pase al equipo", "pase al equipo fuera de horario", "pase por pedido de asesor", "pase porque no entiende",
   "espera en horario", "espera fuera de horario", "no entendi un texto", "no entendi una opcion",
@@ -366,15 +363,33 @@ export function enHorario(ahora: Date, desde = 9 * 60, hasta = 16 * 60 + 50): bo
   return dia >= 1 && dia <= 5 && min >= desde && min <= hasta;
 }
 
+// Cantidad escrita por el cliente ("150", "1.000", "2 mil", "entre 50 y 100"): el número más grande, o null
+export const MINIMO_UNIDADES = 20;
+export function leerCantidad(texto: string): number | null {
+  const s = sinTildes(texto).replace(/(\d)\.(?=\d{3}\b)/g, "$1");
+  const nums: number[] = [];
+  for (const m of s.matchAll(/(\d+(?:,\d+)?)\s*(mil\b|k\b)?/g)) {
+    const n = Number(m[1].replace(",", ".")) * (m[2] ? 1000 : 1);
+    if (Number.isFinite(n)) nums.push(n);
+  }
+  if (!nums.length && /\bmil\b/.test(s)) nums.push(1000);
+  return nums.length ? Math.max(...nums) : null;
+}
+// Rango para priorizar en la bandeja (los mismos ids que tenían los botones de antes)
+export function rangoCantidad(n: number | null): string | null {
+  if (n == null) return null;
+  return n <= 20 ? "ca_20" : n <= 50 ? "ca_50" : n <= 200 ? "ca_200" : n <= 1000 ? "ca_1000" : "ca_mas";
+}
+
 export function armarFicha(d: Obj, telefono: string): string {
   const v = (x: unknown) => (x == null || x === "" ? "—" : String(x));
   return [
     "🎁 PERSONALIZADOS — nueva consulta",
     `Nombre: ${v(d.nombre)} · Tel: +${telefono}`,
     `Empresa: ${v(d.empresa)} · ${v(d.ciudad)}`,
-    `Ocasión: ${v(d.ocasion)}`,
+    ...(d.ocasion ? [`Ocasión: ${v(d.ocasion)}`] : []),
     `Productos: ${v(d.productos)}${d.productos_extra ? " + " + d.productos_extra : ""}`,
-    `Cantidad: ${v(d.cantidad)} · Para: ${v(d.fecha)}`,
+    `Cantidad: ${v(d.cantidad)}${d.bajo_minimo ? " (menos del mínimo de " + MINIMO_UNIDADES + ")" : ""} · Para: ${v(d.fecha)}`,
     `Logo: ${v(d.logo)}`,
     `Origen: ${d.origen === "anuncio" ? "Anuncio personalizados" : "Mensaje directo"}`,
   ].join("\n");
@@ -443,6 +458,8 @@ export function avanzar(chat: EstadoChat, e: Entrada, ahora: Date, g: Guion, cat
   };
   const repreguntar = (k: string) => noEntiendo([msg("no entendi una opcion"), pregunta(k)]);
   const esTexto = e.tipo === "text" && texto !== "";
+  // Respuesta libre: lo escrito, o el título de un botón viejo que el cliente todavía tenga en pantalla
+  const libre = texto !== "" && !e.media_id;
   const pedirTexto = () => noEntiendo([msg("no entendi un texto")]);
   const ok = (): void => { d.intentos = 0; };
 
@@ -451,6 +468,12 @@ export function avanzar(chat: EstadoChat, e: Entrada, ahora: Date, g: Guion, cat
     out.push(msg("condiciones"));
     out.push(msg(abierto ? "pase al equipo" : "pase al equipo fuera de horario"));
     return res("derivado", "humano", "derivado");
+  };
+  const mandarCatalogo = (): Resultado => {
+    out.push(msg("catalogo"));
+    if (catalogoUrl) out.push({ tipo: "documento", link: catalogoUrl, nombre: g.nombreCatalogo });
+    out.push(pregunta("productos"));
+    return res("productos", "bot");
   };
   const recibirLogo = (): Resultado => {
     ok(); d.logo = "Recibido (" + (e.media_tipo ?? "archivo") + ")"; d.logo_media_id = e.media_id;
@@ -483,46 +506,65 @@ export function avanzar(chat: EstadoChat, e: Entrada, ahora: Date, g: Guion, cat
     case "ciudad": {
       if (!esTexto) return pedirTexto();
       ok(); d.ciudad = texto.slice(0, 100);
-      out.push(pregunta("ocasion"));
-      return res("ocasion", "bot");
+      return mandarCatalogo();
     }
+    // Paso que ya no existe: un chat que quedó esperando la ocasión sigue con el catálogo
     case "ocasion": {
-      const o = elegida("ocasion");
-      if (!o) return repreguntar("ocasion");
-      ok(); d.ocasion = o.titulo;
-      out.push(msg("catalogo"));
-      if (catalogoUrl) out.push({ tipo: "documento", link: catalogoUrl, nombre: g.nombreCatalogo });
-      out.push(pregunta("productos"));
-      return res("productos", "bot");
+      ok();
+      return mandarCatalogo();
     }
-    case "productos": {
-      const o = elegida("productos");
-      if (!o) return repreguntar("productos");
-      ok(); d.productos = o.titulo;
-      out.push(pregunta("algo mas"));
-      return res("productos_extra", "bot");
-    }
-    case "productos_extra": {
-      const o = elegida("algo mas");
-      if (!o) {
-        if (!esTexto) return repreguntar("algo mas");
-        d.productos_extra = texto.slice(0, 300);
+    // Productos: WhatsApp no deja marcar varios en una lista, así que se eligen de a uno.
+    // Después de cada uno se vuelve a mostrar la lista con los que faltan y "Listo, seguimos".
+    case "productos":
+    case "productos_mas": {
+      const todos = g.opciones["productos"];
+      const listo = g.opciones["productos: sumar otro"][0];
+      const elegidos: string[] = Array.isArray(d.productos_lista) ? (d.productos_lista as string[]) : [];
+      const seguir = (): Resultado => { out.push(msg("cantidad")); return res("cantidad", "bot"); };
+      const restantes = () => todos.filter((x) => x.id !== "pr_no_se" && !elegidos.includes(x.titulo));
+      const listaMas = (ultimo: string): Salida => ({
+        tipo: "lista", cuerpo: t("productos: sumar otro").replace(/\{producto\}/g, ultimo), boton: g.botonLista, opciones: [...restantes(), listo],
+      });
+      let o: Opcion | null = null;
+      if (chat.paso === "productos_mas") {
+        if (e.opcion_id === listo.id || (texto && sinTildes(texto) === sinTildes(listo.titulo))) { ok(); return seguir(); }
+        o = elegida("productos");
+        if (!o || o.id === "pr_no_se") {
+          return noEntiendo([msg("no entendi una opcion"), listaMas(elegidos[elegidos.length - 1] ?? "")]);
+        }
+      } else {
+        o = elegida("productos");
+        if (!o) return repreguntar("productos");
+        if (o.id === "pr_no_se") { ok(); d.productos = o.titulo; delete d.productos_lista; return seguir(); }
       }
       ok();
-      out.push(pregunta("cantidad"));
+      if (!elegidos.includes(o.titulo)) elegidos.push(o.titulo);
+      d.productos_lista = elegidos;
+      d.productos = elegidos.join(", ");
+      if (!restantes().length) return seguir();     // ya eligió todos
+      out.push(listaMas(o.titulo));
+      return res("productos_mas", "bot");
+    }
+    // Paso que ya no existe ("Algo más"): si el cliente quedó ahí, se guarda lo que escriba y sigue
+    case "productos_extra": {
+      if (esTexto && sinTildes(texto) !== "no, sigamos") d.productos_extra = texto.slice(0, 300);
+      ok();
+      out.push(msg("cantidad"));
       return res("cantidad", "bot");
     }
     case "cantidad": {
-      const o = elegida("cantidad");
-      if (!o) return repreguntar("cantidad");
-      ok(); d.cantidad = o.titulo; d.cantidad_id = o.id;
-      out.push(pregunta("fecha"));
+      // Se acepta lo que escriba; si es menos del mínimo igual sigue y la bandeja lo marca
+      if (!libre) return pedirTexto();
+      ok(); d.cantidad = texto.slice(0, 100);
+      const n = leerCantidad(texto);
+      delete d.cantidad_id; delete d.cantidad_num; delete d.bajo_minimo;
+      if (n != null) { d.cantidad_num = n; d.cantidad_id = rangoCantidad(n); if (n < MINIMO_UNIDADES) d.bajo_minimo = true; }
+      out.push(msg("fecha"));
       return res("fecha", "bot");
     }
     case "fecha": {
-      const o = elegida("fecha");
-      if (!o) return repreguntar("fecha");
-      ok(); d.fecha = o.titulo; d.fecha_id = o.id;
+      if (!libre) return pedirTexto();
+      ok(); d.fecha = texto.slice(0, 100); delete d.fecha_id;
       out.push(pregunta("logo"));
       return res("logo", "bot");
     }
@@ -757,5 +799,5 @@ if (D && D.serve) {
 
 // ---------- Copia interna del guion (la genera `npm run guion` a partir de GUION.md; no editar a mano) ----------
 // GUION_BASE_INICIO
-const GUION_BASE = "# Guion del bot de personalizados\n\n> **Cómo editar este archivo**\n> - Cambiá los textos que están debajo de cada título. **No cambies los títulos** (las líneas que empiezan con `##`): el bot los usa para saber qué texto es cada uno.\n> - Las líneas que empiezan con `- ` son las **opciones** (botones o listas). Podés cambiarles el texto, pero **no agregar ni quitar** opciones.\n> - Largo máximo: botones **20 caracteres**, opciones de lista **24**, cada mensaje **1.024**.\n> - `{nombre}` se reemplaza por el nombre del cliente. Si todavía no lo dijo, se borra solo (y la coma de antes también).\n> - `{espera}` se reemplaza por \"Espera en horario\" o \"Espera fuera de horario\" según la hora.\n> - Las líneas que empiezan con `>` son notas para quien edita: el bot no las lee.\n> - Antes de publicarlo, corré `npm run guion` para revisar que esté todo bien. Después subilo a Supabase (ver PUESTA-EN-MARCHA.md).\n\n## Configuración\n- Catálogo: catalogo.pdf\n- Nombre del catálogo: Catálogo de personalizados.pdf\n- Horario de atención: 09:00 a 16:50\n- Palabras para pedir una persona: asesor, hablar con alguien, una persona, humano, vendedor\n- Texto del anuncio: quiero info de productos personalizados\n- Botón de las listas: Ver opciones\n\n> Catálogo: si es un nombre de archivo, se busca en Supabase Storage (carpeta \"bot\"). También puede ser un link completo (https://...). Si se deja vacío, el bot no manda PDF.\n> Horario de atención: de lunes a viernes, hora de Buenos Aires.\n\n## Saludo\n¡Hola! 👋 Soy el asistente de Cindy Mayorista. Te ayudo con los productos personalizados con el logo de tu empresa. ¿Cómo te llamás?\n\n## Para quién\n¡Gracias, {nombre}! Para orientarte mejor: ¿para quién son los productos?\n- Para mi empresa\n- Para revender\n- Para mí\n\n## Respuesta para revender\n¡Genial! Para comprar para tu negocio te paso con nuestra atención mayorista.\n\n## Respuesta para mí\n¡Gracias por escribirnos! Por ahora los personalizados los hacemos solo para empresas. Si en algún momento lo necesitás para tu empresa, escribinos y lo vemos 😊\n\n## Empresa\n¿Cómo se llama la empresa y a qué se dedica?\n\n## Ciudad\n¿De qué ciudad nos escribís?\n\n## Ocasión\n¡Buenísimo! ¿Para qué ocasión es el regalo?\n- Regalo a empleados\n- Regalo a clientes\n- Evento o feria\n- Fin de año\n- Otra ocasión\n\n## Catálogo\nTe paso nuestro catálogo de productos personalizables 👇 Son ejemplos de trabajos que ya hicimos: cuando armamos tu propuesta confirmamos qué hay disponible.\n\n## Productos\n¿Qué tipo de producto te interesa más?\n- Valijas y bolsos\n- Mochilas\n- Térmicos y botellas\n- Accesorios de viaje\n- Gorros\n- Todavía no sé\n\n## Algo más\n¿Querés sumar otro tipo de producto o algún modelo puntual del catálogo? Podés escribírmelo.\n- No, sigamos\n\n## Cantidad\n¿Más o menos cuántas unidades necesitás?\n- Hasta 20\n- 21 a 50\n- 51 a 200\n- 201 a 1.000\n- Más de 1.000\n\n## Fecha\n¿Para cuándo lo necesitás?\n- Este mes\n- En 1 o 2 meses\n- Sin fecha fija\n\n## Logo\n¿Tenés el logo de la empresa? Si podés, mandalo por acá (lo ideal es PDF, AI o PNG con fondo transparente).\n- Lo mando ahora\n- Lo mando después\n- No tengo logo\n\n## Logo: esperando el archivo\nDale, mandalo por acá cuando quieras 📎\n\n## Logo: recibido\n¡Recibido! 🙌\n\n## Logo: lo manda después\nDale, se lo podés mandar después a quien te atienda.\n\n## Logo: no tiene\nNo hay problema, lo vemos juntos.\n\n## Logo: todavía no llegó\nEstoy esperando el archivo del logo 📎 Si preferís, mandalo después a quien te atienda.\n\n## Condiciones\nAsí trabajamos los personalizados:\n1️⃣ Elegís los productos\n2️⃣ Nos mandás el logo\n3️⃣ Te mostramos cómo queda antes de producir\n4️⃣ Producimos y te lo enviamos\n\nLos precios son + IVA y te armamos una propuesta a medida según productos y cantidades. Enviamos a todo el país por el transporte que elijas.\n\n## Pase al equipo\n¡Listo, {nombre}! Ya le pasé todo a nuestro equipo de ventas. En breve te escribe una persona para mandarte la propuesta 🧡\n\n## Pase al equipo fuera de horario\n¡Listo, {nombre}! Ya le pasé todo a nuestro equipo. {espera}\n\n## Pase por pedido de asesor\n¡Dale, {nombre}! Te paso con una persona del equipo con lo que ya me contaste. {espera}\n\n## Pase porque no entiende\nDisculpá, {nombre}, te paso con una persona del equipo para seguir. {espera}\n\n## Espera en horario\nEn breve te escribe.\n\n## Espera fuera de horario\nAhora estamos fuera de horario (atendemos de lunes a viernes de {horario}): te escribimos el próximo día hábil a primera hora.\n\n## No entendí un texto\nPerdón, no pude entenderlo. ¿Me lo escribís?\n\n## No entendí una opción\nPerdón, no te entendí. Elegí una de las opciones 👇\n";
+const GUION_BASE = "# Guion del bot de personalizados\n\n> **Cómo editar este archivo**\n> - Cambiá los textos que están debajo de cada título. **No cambies los títulos** (las líneas que empiezan con `##`): el bot los usa para saber qué texto es cada uno.\n> - Las líneas que empiezan con `- ` son las **opciones** (botones o listas). Podés cambiarles el texto, pero **no agregar ni quitar** opciones.\n> - Cantidad y Fecha no tienen opciones: el cliente las escribe como quiera.\n> - Largo máximo: botones **20 caracteres**, opciones de lista **24**, cada mensaje **1.024**.\n> - `{nombre}` se reemplaza por el nombre del cliente. Si todavía no lo dijo, se borra solo (y la coma de antes también).\n> - `{producto}` (solo en \"Productos: sumar otro\") se reemplaza por el producto que el cliente acaba de elegir.\n> - `{espera}` se reemplaza por \"Espera en horario\" o \"Espera fuera de horario\" según la hora.\n> - Las líneas que empiezan con `>` son notas para quien edita: el bot no las lee.\n> - Antes de publicarlo, corré `npm run guion` para revisar que esté todo bien. Después subilo a Supabase (ver PUESTA-EN-MARCHA.md).\n\n## Configuración\n- Catálogo: catalogo.pdf\n- Nombre del catálogo: Catálogo de personalizados.pdf\n- Horario de atención: 09:00 a 16:50\n- Palabras para pedir una persona: asesor, hablar con alguien, una persona, humano, vendedor\n- Texto del anuncio: quiero info de productos personalizados\n- Botón de las listas: Ver opciones\n\n> Catálogo: si es un nombre de archivo, se busca en Supabase Storage (carpeta \"bot\"). También puede ser un link completo (https://...). Si se deja vacío, el bot no manda PDF.\n> Horario de atención: de lunes a viernes, hora de Buenos Aires.\n\n## Saludo\n¡Hola! 👋 Soy el asistente de Cindy Mayorista. Te ayudo con los productos personalizados con el logo de tu empresa. ¿Cómo te llamás?\n\n## Para quién\n¡Gracias, {nombre}! Para orientarte mejor: ¿para quién son los productos?\n- Para mi empresa\n- Para revender\n- Para mí\n\n## Respuesta para revender\n¡Genial! Para comprar para tu negocio te paso con nuestra atención mayorista.\n\n## Respuesta para mí\n¡Gracias por escribirnos! Por ahora los personalizados los hacemos solo para empresas. Si en algún momento lo necesitás para tu empresa, escribinos y lo vemos 😊\n\n## Empresa\n¿Cómo se llama la empresa y a qué se dedica?\n\n## Ciudad\n¿De qué ciudad nos escribís?\n\n## Catálogo\nTe paso el catálogo de artículos personalizables 👇 Son ejemplos de trabajos que ya hicimos y productos disponibles para la personalización.\n\n## Productos\n¿Qué productos te interesan más? Podés elegir varios, de a uno.\n- Valijas y bolsos\n- Mochilas\n- Térmicos y botellas\n- Accesorios de viaje\n- Gorros\n- Todavía no sé\n\n## Productos: sumar otro\nAnoté {producto}. ¿Querés sumar otro?\n- Listo, seguimos\n\n> En \"sumar otro\" se muestran los productos que todavía no eligió y, al final, la opción de arriba para seguir.\n\n## Cantidad\n¿Cuántas unidades necesitás? El mínimo es de 20 unidades: a partir de ahí escribime la cantidad que quieras.\n\n## Fecha\n¿Para qué fecha lo necesitás?\n\n## Logo\n¿Tenés el logo de la empresa? Si podés, mandalo por acá (lo ideal es PDF, AI o PNG con fondo transparente).\n- Lo mando ahora\n- Lo mando después\n- No tengo logo\n\n## Logo: esperando el archivo\nDale, mandalo por acá cuando quieras 📎\n\n## Logo: recibido\n¡Recibido! 🙌\n\n## Logo: lo manda después\nDale, se lo podés mandar después a quien te atienda.\n\n## Logo: no tiene\nNo hay problema, lo vemos juntos.\n\n## Logo: todavía no llegó\nEstoy esperando el archivo del logo 📎 Si preferís, mandalo después a quien te atienda.\n\n## Condiciones\nAsí trabajamos los personalizados:\n1️⃣ Elegís los productos\n2️⃣ Nos mandás el logo\n3️⃣ Te mostramos cómo queda antes de producir\n4️⃣ Producimos y te lo enviamos\n\nLos precios son + IVA y te armamos una propuesta a medida según productos y cantidades. Enviamos a todo el país por el transporte que elijas.\n\n## Pase al equipo\n¡Listo, {nombre}! Ya le pasé todo a nuestro equipo de ventas. En breve te escribe una persona para mandarte la propuesta 🧡\n\n## Pase al equipo fuera de horario\n¡Listo, {nombre}! Ya le pasé todo a nuestro equipo. {espera}\n\n## Pase por pedido de asesor\n¡Dale, {nombre}! Te paso con una persona del equipo con lo que ya me contaste. {espera}\n\n## Pase porque no entiende\nDisculpá, {nombre}, te paso con una persona del equipo para seguir. {espera}\n\n## Espera en horario\nEn breve te escribe.\n\n## Espera fuera de horario\nAhora estamos fuera de horario (atendemos de lunes a viernes de {horario}): te escribimos el próximo día hábil a primera hora.\n\n## No entendí un texto\nPerdón, no pude entenderlo. ¿Me lo escribís?\n\n## No entendí una opción\nPerdón, no te entendí. Elegí una de las opciones 👇\n";
 // GUION_BASE_FIN

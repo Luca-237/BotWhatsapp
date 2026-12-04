@@ -4,10 +4,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { avanzar, enHorario, armarFicha, armarMensaje, leerGuion, linkCatalogo, guionActual, olvidarGuion, manejar } from '../supabase/functions/whatsapp-webhook/index.ts';
+import { avanzar, enHorario, armarFicha, armarMensaje, leerGuion, linkCatalogo, guionActual, olvidarGuion, manejar, leerCantidad, rangoCantidad } from '../supabase/functions/whatsapp-webhook/index.ts';
 const MD = fs.readFileSync(new URL('../GUION.md', import.meta.url), 'utf8');
 const G = leerGuion(MD).guion;
-const OPC = { para_quien: G.opciones['para quien'], ocasion: G.opciones.ocasion, productos: G.opciones.productos, extra: G.opciones['algo mas'], cantidad: G.opciones.cantidad, fecha: G.opciones.fecha, logo: G.opciones.logo };
+const OPC = { para_quien: G.opciones['para quien'], productos: G.opciones.productos, sumar: G.opciones['productos: sumar otro'], logo: G.opciones.logo };
 import * as E from './ejemplos.mjs';
 
 // Martes 02/12/2026 12:00 en Buenos Aires = 15:00 UTC; sábado 05/12 12:00; martes 20:00
@@ -38,11 +38,11 @@ const CAMINO = [
   opc('pq_empresa'),
   txt('Distribuidora Andina, bebidas'),
   txt('Rosario'),
-  opc('oc_clientes'),
   opc('pr_termicos'),
-  txt('También gorros'),
-  opc('ca_200'),
-  opc('fe_1_2'),
+  opc('pr_gorros'),
+  opc('pr_listo'),
+  txt('Unas 150'),
+  txt('Para el 15 de enero'),
   opc('lo_ahora'),
   img(),
 ];
@@ -53,9 +53,11 @@ test('camino completo: junta todos los datos y pasa al equipo en horario', () =>
   assert.equal(chat.estado, 'humano');
   assert.equal(chat.paso, 'derivado');
   assert.deepEqual(
-    [chat.datos.nombre, chat.datos.para, chat.datos.empresa, chat.datos.ciudad, chat.datos.ocasion, chat.datos.productos, chat.datos.productos_extra, chat.datos.cantidad, chat.datos.fecha, chat.datos.logo_media_id, chat.datos.origen],
-    ['Martina', 'Para mi empresa', 'Distribuidora Andina, bebidas', 'Rosario', 'Regalo a clientes', 'Térmicos y botellas', 'También gorros', '51 a 200', 'En 1 o 2 meses', 'MEDIA-9', 'anuncio'],
+    [chat.datos.nombre, chat.datos.para, chat.datos.empresa, chat.datos.ciudad, chat.datos.productos, chat.datos.cantidad, chat.datos.cantidad_id, chat.datos.fecha, chat.datos.logo_media_id, chat.datos.origen],
+    ['Martina', 'Para mi empresa', 'Distribuidora Andina, bebidas', 'Rosario', 'Térmicos y botellas, Gorros', 'Unas 150', 'ca_200', 'Para el 15 de enero', 'MEDIA-9', 'anuncio'],
   );
+  assert.equal(chat.datos.ocasion, undefined, 'ya no se pregunta la ocasión');
+  assert.equal(chat.datos.bajo_minimo, undefined);
   assert.match(salidas[0].cuerpo, /Soy el asistente de Cindy Mayorista/);
   assert.match(salidas.at(-2).cuerpo, /Así trabajamos los personalizados/);
   assert.match(salidas.at(-1).cuerpo, /¡Listo, Martina! .*En breve te escribe/);
@@ -82,9 +84,9 @@ test('"Para revender" pasa a atención mayorista; "Para mí" cierra con la etiqu
 });
 
 test('acepta que el cliente escriba la opción en vez de tocarla (sin importar tildes ni mayúsculas)', () => {
-  const { chat } = recorrer([txt('hola'), txt('Ana'), txt('para mi EMPRESA'), txt('ACME, ropa'), txt('Córdoba'), txt('fin de ano')]);
+  const { chat } = recorrer([txt('hola'), txt('Ana'), txt('para mi EMPRESA'), txt('ACME, ropa'), txt('Córdoba'), txt('MOCHILAS')]);
   assert.equal(chat.datos.para, 'Para mi empresa');
-  assert.equal(chat.datos.ocasion, 'Fin de año');
+  assert.equal(chat.datos.productos, 'Mochilas');
 });
 
 test('"asesor" en cualquier paso pasa a una persona con lo que había', () => {
@@ -111,7 +113,7 @@ test('un error y después una respuesta válida reinicia el contador', () => {
 });
 
 test('logo: después, no tengo, mandarlo sin avisar, o no mandarlo nunca', () => {
-  const hasta = CAMINO.slice(0, 10);
+  const hasta = CAMINO.slice(0, CAMINO.length - 2);
   let { chat } = recorrer([...hasta, opc('lo_despues')]);
   assert.equal(chat.datos.logo, 'Lo manda después');
   ({ chat } = recorrer([...hasta, opc('lo_no')]));
@@ -122,14 +124,15 @@ test('logo: después, no tengo, mandarlo sin avisar, o no mandarlo nunca', () =>
   assert.deepEqual([chat.estado, chat.datos.logo], ['humano', 'Quedó en mandarlo']);
 });
 
-test('"No, sigamos" en productos extra no guarda nada extra', () => {
-  const { chat } = recorrer([...CAMINO.slice(0, 7), opc('ex_no')]);
-  assert.equal(chat.paso, 'cantidad');
-  assert.equal(chat.datos.productos_extra, undefined);
+test('"Algo más" ya no se pregunta: un chat que quedó ahí guarda lo que escriba y sigue a la cantidad', () => {
+  let r = avanzar({ paso: 'productos_extra', datos: {}, estado: 'bot' }, txt('El modelo M-200'), EN_HORARIO, G);
+  assert.deepEqual([r.paso, r.datos.productos_extra], ['cantidad', 'El modelo M-200']);
+  r = avanzar({ paso: 'productos_extra', datos: {}, estado: 'bot' }, { tipo: 'interactive', texto: 'No, sigamos', opcion_id: 'ex_no', media_id: null, media_tipo: null }, EN_HORARIO, G);
+  assert.deepEqual([r.paso, r.datos.productos_extra], ['cantidad', undefined]);
 });
 
 test('catálogo: si hay link manda el PDF; si no, solo el texto', () => {
-  const pasos = CAMINO.slice(0, 6);
+  const pasos = CAMINO.slice(0, 5); // después de la ciudad va directo el catálogo
   let { r } = recorrer(pasos, EN_HORARIO, nuevo(), 'https://ejemplo.com/catalogo.pdf');
   assert.deepEqual(r.salidas.map((s) => s.tipo), ['texto', 'documento', 'lista']);
   ({ r } = recorrer(pasos));
@@ -145,24 +148,89 @@ test('con una persona a cargo el bot no contesta; un chat cerrado que vuelve arr
 
 test('límites de WhatsApp: hasta 3 botones de 20 caracteres y listas de hasta 10 filas de 24', () => {
   for (const [clave, ops] of Object.entries(OPC)) {
-    for (const o of ops) assert.ok(o.titulo.length <= 20 || ['ocasion', 'productos', 'cantidad'].includes(clave), `${clave}: ${o.titulo}`);
+    for (const o of ops) assert.ok(o.titulo.length <= 20 || ['productos'].includes(clave), `${clave}: ${o.titulo}`);
     for (const o of ops) assert.ok(o.titulo.length <= 24, o.titulo);
     assert.ok(ops.length <= 10);
   }
-  for (const c of ['para_quien', 'extra', 'fecha', 'logo']) assert.ok(OPC[c].length <= 3, c);
+  for (const c of ['para_quien', 'sumar', 'logo']) assert.ok(OPC[c].length <= 3, c);
   const b = armarMensaje('549', { tipo: 'botones', cuerpo: 'x', opciones: OPC.logo });
   assert.equal(b.interactive.action.buttons[0].reply.title, 'Lo mando ahora');
-  const l = armarMensaje('549', { tipo: 'lista', cuerpo: 'x', boton: 'Ver opciones', opciones: OPC.cantidad });
-  assert.equal(l.interactive.action.sections[0].rows.length, 5);
+  const l = armarMensaje('549', { tipo: 'lista', cuerpo: 'x', boton: 'Ver opciones', opciones: OPC.productos });
+  assert.equal(l.interactive.action.sections[0].rows.length, 6);
   const d = armarMensaje('549', { tipo: 'documento', link: 'https://x/c.pdf', nombre: 'c.pdf' });
   assert.equal(d.document.link, 'https://x/c.pdf');
+});
+
+test('cantidad y fecha se escriben libres; menos de 20 se acepta y queda marcado', () => {
+  const hasta = CAMINO.slice(0, 8); // hasta "Listo, seguimos"
+  let { r, chat } = recorrer(hasta);
+  assert.equal(chat.paso, 'cantidad');
+  assert.equal(r.salidas.at(-1).tipo, 'texto', 'sin botones ni lista');
+  assert.match(r.salidas.at(-1).cuerpo, /mínimo es de 20 unidades/);
+  ({ r, chat } = recorrer([...hasta, txt('10')]));
+  assert.equal(chat.paso, 'fecha');
+  assert.deepEqual([chat.datos.cantidad, chat.datos.cantidad_num, chat.datos.bajo_minimo], ['10', 10, true]);
+  assert.equal(r.salidas.at(-1).tipo, 'texto');
+  assert.match(r.salidas.at(-1).cuerpo, /¿Para qué fecha lo necesitás\?/);
+  assert.match(armarFicha(chat.datos, '549'), /Cantidad: 10 \(menos del mínimo de 20\)/);
+  ({ chat } = recorrer([...hasta, txt('no sé todavía'), txt('cuanto antes')]));
+  assert.deepEqual([chat.paso, chat.datos.cantidad, chat.datos.cantidad_id, chat.datos.fecha], ['logo', 'no sé todavía', undefined, 'cuanto antes']);
+  // un audio en vez de escribir: pide que lo escriba
+  ({ r } = recorrer([...hasta, audio()]));
+  assert.match(r.salidas[0].cuerpo, /¿Me lo escribís\?/);
+  // leer la cantidad
+  assert.equal(leerCantidad('1.000 unidades'), 1000);
+  assert.equal(leerCantidad('2 mil'), 2000);
+  assert.equal(leerCantidad('entre 50 y 100'), 100);
+  assert.equal(leerCantidad('mil'), 1000);
+  assert.equal(leerCantidad('no sé'), null);
+  assert.deepEqual([20, 21, 200, 1000, 1001].map(rangoCantidad), ['ca_20', 'ca_50', 'ca_200', 'ca_1000', 'ca_mas']);
+});
+
+test('chats a mitad de camino con el guion viejo: la ocasión pasa al catálogo y los botones viejos se toman como texto', () => {
+  let r = avanzar({ paso: 'ocasion', datos: { nombre: 'Ana' }, estado: 'bot' }, opc('oc_clientes'), EN_HORARIO, G);
+  assert.equal(r.paso, 'productos');
+  assert.deepEqual(r.salidas.map((s) => s.tipo), ['texto', 'lista']);
+  r = avanzar({ paso: 'cantidad', datos: {}, estado: 'bot' }, { tipo: 'interactive', texto: '201 a 1.000', opcion_id: 'ca_1000', media_id: null, media_tipo: null }, EN_HORARIO, G);
+  assert.deepEqual([r.paso, r.datos.cantidad, r.datos.cantidad_id], ['fecha', '201 a 1.000', 'ca_1000']);
+  // El guion viejo (con Ocasión y opciones en Cantidad y Fecha) se sigue pudiendo leer
+  const viejo = MD.replace('## Catálogo', '## Ocasión\n¿Para qué ocasión?\n- Regalo a clientes\n\n## Catálogo');
+  assert.deepEqual(leerGuion(viejo).errores, []);
+});
+
+test('productos: se eligen varios de a uno; la lista vuelve sin los ya elegidos y con "Listo, seguimos"', () => {
+  const hasta = CAMINO.slice(0, 5); // hasta la ciudad
+  let { r, chat } = recorrer([...hasta, opc('pr_mochilas')]);
+  assert.equal(chat.paso, 'productos_mas');
+  const lista = r.salidas.at(-1);
+  assert.equal(lista.tipo, 'lista');
+  assert.match(lista.cuerpo, /^Anoté Mochilas\. ¿Querés sumar otro\?/);
+  assert.deepEqual(lista.opciones.map((o) => o.id), ['pr_valijas', 'pr_termicos', 'pr_accesorios', 'pr_gorros', 'pr_listo']);
+  // escribirlo también vale; repetir uno no lo duplica
+  ({ r, chat } = recorrer([...hasta, opc('pr_mochilas'), txt('gorros'), opc('pr_mochilas')]));
+  assert.equal(chat.datos.productos, 'Mochilas, Gorros');
+  assert.deepEqual(r.salidas.at(-1).opciones.map((o) => o.id), ['pr_valijas', 'pr_termicos', 'pr_accesorios', 'pr_listo']);
+  // "Listo, seguimos" (tocado o escrito) pasa a la cantidad
+  ({ r, chat } = recorrer([...hasta, opc('pr_mochilas'), txt('listo, seguimos')]));
+  assert.equal(chat.paso, 'cantidad');
+  assert.match(r.salidas.at(-1).cuerpo, /¿Cuántas unidades necesitás\?/);
+  // si elige todos, sigue solo
+  ({ chat } = recorrer([...hasta, ...['pr_valijas', 'pr_mochilas', 'pr_termicos', 'pr_accesorios', 'pr_gorros'].map(opc)]));
+  assert.deepEqual([chat.paso, chat.datos.productos], ['cantidad', 'Valijas y bolsos, Mochilas, Térmicos y botellas, Accesorios de viaje, Gorros']);
+  // "Todavía no sé" de entrada sigue directo
+  ({ chat } = recorrer([...hasta, opc('pr_no_se')]));
+  assert.deepEqual([chat.paso, chat.datos.productos], ['cantidad', 'Todavía no sé']);
+  // algo que no es una opción: repregunta con la misma lista
+  ({ r, chat } = recorrer([...hasta, opc('pr_mochilas'), txt('qué?')]));
+  assert.equal(chat.paso, 'productos_mas');
+  assert.equal(r.salidas.at(-1).opciones.at(-1).id, 'pr_listo');
 });
 
 test('ficha para el vendedor', () => {
   const { chat } = recorrer(CAMINO);
   const f = armarFicha(chat.datos, '5493534000001');
   assert.match(f, /Nombre: Martina · Tel: \+5493534000001/);
-  assert.match(f, /Productos: Térmicos y botellas \+ También gorros/);
+  assert.match(f, /Productos: Térmicos y botellas, Gorros\n/);
   assert.match(f, /Origen: Anuncio personalizados/);
 });
 
@@ -199,8 +267,8 @@ test('GUION.md del proyecto está completo y sin errores', () => {
 });
 
 test('detecta errores al editar: opciones de más, títulos largos, secciones borradas', () => {
-  let r = leerGuion(MD.replace('- Sin fecha fija', '- Sin fecha fija\n- Ya mismo'));
-  assert.match(r.errores.join(), /"fecha" tiene que tener 3 opciones/);
+  let r = leerGuion(MD.replace('- No tengo logo', '- No tengo logo\n- Ya mismo'));
+  assert.match(r.errores.join(), /"logo" tiene que tener 3 opciones/);
   r = leerGuion(MD.replace('- Lo mando ahora', '- Lo mando ahora mismo por acá'));
   assert.match(r.errores.join(), /más de 20 caracteres/);
   r = leerGuion(MD.replace('## Ciudad', '## Localidad'));

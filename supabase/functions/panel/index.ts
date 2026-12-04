@@ -162,6 +162,8 @@ export async function subirANube(n: Nube, archivo: Blob, recurso: "image" | "vid
 //  video: MP4 H.264 + AAC liviano, como la calidad estándar de WhatsApp: hasta 848 px de lado
 //  (480p) y 1000 kbps de imagen, así un video de 30 s llega pesando unos 4 MB aunque el iPhone
 //  lo haya grabado en 4K. Si es largo, baja el bitrate (y a 640 px) para que entre en 16 MB.
+//  Perfil Baseline: Meta rechaza (error 131053, "file scrutiny") los H.264 con B-frames, que
+//  es lo que arma Cloudinary con el perfil Main.
 export const MAX_VIDEO_SEG = 10 * 60;
 export const VIDEO_LADO = 848;
 export const VIDEO_KBPS = 1000;
@@ -176,17 +178,40 @@ export function planVideo(segundos: number): { transf: string; ext: string; mime
   const kbps = Math.min(VIDEO_KBPS, Math.floor(total - 160));    // 160 kbps quedan para el audio y el contenedor
   if (kbps < 250) return { error: "El video es muy largo para mandarlo por WhatsApp con buena calidad. Mandá uno más corto." };
   const lado = kbps >= 700 ? VIDEO_LADO : 640;
-  return { transf: `vc_h264:main,ac_aac,br_${kbps}k,c_limit,w_${lado},h_${lado}`, ext: "mp4", mime: "video/mp4", kbps };
+  return { transf: `vc_h264:baseline:3.1,ac_aac,br_${kbps}k,c_limit,w_${lado},h_${lado}`, ext: "mp4", mime: "video/mp4", kbps };
 }
-// Baja la versión preparada; si Cloudinary todavía la está procesando (423), espera y reintenta
-export async function bajarDeNube(url: string, pedir: typeof fetch = fetch, esperar = (ms: number) => new Promise((r) => setTimeout(r, ms)), intentos = 18): Promise<Blob> {
+// ¿Es un MP4 terminado? La primera vez que se pide un video, Cloudinary lo entrega "en vivo"
+// mientras lo comprime: un MP4 en pedazos (moof) que Meta rechaza. WhatsApp además pide el
+// índice (moov) antes de los datos (mdat). Se recorren solo las cajas de primer nivel.
+export function mp4Completo(b: Uint8Array): boolean {
+  const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  let pos = 0, moov = false;
+  while (pos + 8 <= b.length) {
+    let largo = v.getUint32(pos);
+    const tipo = String.fromCharCode(b[pos + 4], b[pos + 5], b[pos + 6], b[pos + 7]);
+    if (largo === 1) { if (pos + 16 > b.length) return false; largo = Number(v.getBigUint64(pos + 8)); }
+    else if (largo === 0) largo = b.length - pos;
+    if (largo < 8) return false;
+    if (tipo === "moof") return false;
+    if (tipo === "moov") moov = true;
+    if (tipo === "mdat") return moov;
+    pos += largo;
+  }
+  return moov;
+}
+export class NubePendiente extends Error {}
+// Baja la versión preparada; si Cloudinary todavía la está procesando (423) o la manda a medio
+// hacer (revisar = false), espera y reintenta. Si no llega a tiempo, NubePendiente.
+export async function bajarDeNube(url: string, pedir: typeof fetch = fetch, esperar = (ms: number) => new Promise((r) => setTimeout(r, ms)), intentos = 18, revisar?: (b: Uint8Array) => boolean): Promise<Blob> {
   for (let i = 0; i < intentos; i++) {
     const r = await pedir(url);
     if (r.status === 423) { await esperar(5000); continue; }
     if (!r.ok) throw new Error(`Cloudinary no pudo preparar el archivo (${r.status}${r.headers.get("x-cld-error") ? ": " + r.headers.get("x-cld-error") : ""})`);
-    return await r.blob();
+    const b = await r.blob();
+    if (revisar && !revisar(new Uint8Array(await b.arrayBuffer()))) { await esperar(5000); continue; }
+    return b;
   }
-  throw new Error("Cloudinary tardó demasiado en preparar el video. Probá de nuevo en un minuto.");
+  throw new NubePendiente("Cloudinary todavía está comprimiendo el video");
 }
 
 // Baja un archivo de Meta y lo guarda en Cloudinary
@@ -331,13 +356,17 @@ export async function manejarPanel(req: Request, d: DepsPanel): Promise<Response
     const url = urlNube(nube, recurso, plan.transf, publicId, plan.ext);
     let mediaId: string, wamid: string | null;
     try {
-      const listo = await bajarDeNube(url, pedir, d.esperar as never);
+      const listo = await bajarDeNube(url, pedir, d.esperar as never, recurso === "video" ? 16 : 18, recurso === "video" ? mp4Completo : undefined);
       if (listo.size > (recurso === "image" ? 5 : 16) * MB) return json({ error: `Quedó en ${(listo.size / MB).toFixed(1)} MB y WhatsApp no lo acepta. Probá con uno más corto.` }, 413);
       const nombreFinal = nombre.replace(/\.[^.]*$/, "") + "." + plan.ext;
       mediaId = await subirArchivo(d, ok.numero, listo, nombreFinal, plan.mime);
       const tipo = recurso === "image" ? "image" : "video";
       wamid = await enviarMensaje(d, ok.numero, telefono, () => ({ type: tipo, [tipo]: pie ? { id: mediaId, caption: pie } : { id: mediaId } }));
-    } catch (e) { return json({ error: e instanceof Error ? e.message : String(e) }, 502); }
+    } catch (e) {
+      // Video largo: todavía se está comprimiendo; la bandeja vuelve a pedirlo en unos segundos
+      if (e instanceof NubePendiente) return json({ pendiente: true });
+      return json({ error: e instanceof Error ? e.message : String(e) }, 502);
+    }
     if (wamid) {
       await d.guardarSaliente({
         wamid, telefono, direccion: "saliente", tipo: recurso, texto: pie || nombre, media_id: mediaId, media_tipo: plan.mime,

@@ -3,8 +3,10 @@
 > **Cómo editar este archivo**
 > - Cambiá los textos que están debajo de cada título. **No cambies los títulos** (las líneas que empiezan con `##`): el bot los usa para saber qué texto es cada uno.
 > - Las líneas que empiezan con `- ` son las **opciones** (botones o listas). Podés cambiarles el texto, pero **no agregar ni quitar** opciones.
+> - Cantidad y Fecha no tienen opciones: el cliente las escribe como quiera.
 > - Largo máximo: botones **20 caracteres**, opciones de lista **24**, cada mensaje **1.024**.
 > - `{nombre}` se reemplaza por el nombre del cliente. Si todavía no lo dijo, se borra solo (y la coma de antes también).
+> - `{producto}` (solo en "Productos: sumar otro") se reemplaza por el producto que el cliente acaba de elegir.
 > - `{espera}` se reemplaza por "Espera en horario" o "Espera fuera de horario" según la hora.
 > - Las líneas que empiezan con `>` son notas para quien edita: el bot no las lee.
 > - Antes de publicarlo, corré `npm run guion` para revisar que esté todo bien. Después subilo a Supabase (ver PUESTA-EN-MARCHA.md).
@@ -41,19 +43,11 @@
 ## Ciudad
 ¿De qué ciudad nos escribís?
 
-## Ocasión
-¡Buenísimo! ¿Para qué ocasión es el regalo?
-- Regalo a empleados
-- Regalo a clientes
-- Evento o feria
-- Fin de año
-- Otra ocasión
-
 ## Catálogo
-Te paso nuestro catálogo de productos personalizables 👇 Son ejemplos de trabajos que ya hicimos: cuando armamos tu propuesta confirmamos qué hay disponible.
+Te paso el catálogo de artículos personalizables 👇 Son ejemplos de trabajos que ya hicimos y productos disponibles para la personalización.
 
 ## Productos
-¿Qué tipo de producto te interesa más?
+¿Qué productos te interesan más? Podés elegir varios, de a uno.
 - Valijas y bolsos
 - Mochilas
 - Térmicos y botellas
@@ -61,23 +55,17 @@ Te paso nuestro catálogo de productos personalizables 👇 Son ejemplos de trab
 - Gorros
 - Todavía no sé
 
-## Algo más
-¿Querés sumar otro tipo de producto o algún modelo puntual del catálogo? Podés escribírmelo.
-- No, sigamos
+## Productos: sumar otro
+Anoté {producto}. ¿Querés sumar otro?
+- Listo, seguimos
+
+> En "sumar otro" se muestran los productos que todavía no eligió y, al final, la opción de arriba para seguir.
 
 ## Cantidad
-¿Más o menos cuántas unidades necesitás?
-- Hasta 20
-- 21 a 50
-- 51 a 200
-- 201 a 1.000
-- Más de 1.000
+¿Cuántas unidades necesitás? El mínimo es de 20 unidades: a partir de ahí escribime la cantidad que quieras.
 
 ## Fecha
-¿Para cuándo lo necesitás?
-- Este mes
-- En 1 o 2 meses
-- Sin fecha fija
+¿Para qué fecha lo necesitás?
 
 ## Logo
 ¿Tenés el logo de la empresa? Si podés, mandalo por acá (lo ideal es PDF, AI o PNG con fondo transparente).

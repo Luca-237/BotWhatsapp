@@ -211,3 +211,4 @@ Pasos, en este orden:
 3. Volver a desplegar las funciones `panel` y `whatsapp-webhook` (Verify JWT apagado en las dos).
 4. Publicar el panel en Ferozo.
 5. Probar desde un celular: mandar una foto, un video del iPhone (.MOV) y recibir una foto del cliente; en Cloudinary tienen que aparecer en `bandeja-whatsapp/salientes` y `bandeja-whatsapp/entrantes`.
+- Videos (04/12/2026): Meta rechaza con error 131053 los H.264 con B-frames, así que se pide perfil Baseline (`vc_h264:baseline:3.1`). La primera vez que se pide un video, Cloudinary lo entrega en pedazos mientras comprime; la función espera hasta tener el MP4 terminado y, si tarda, responde `pendiente` y la bandeja vuelve a pedirlo. Si un video no llega, mirar `wa_estados` (estado `failed` y `errores`).

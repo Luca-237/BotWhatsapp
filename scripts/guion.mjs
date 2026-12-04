@@ -20,9 +20,15 @@ if (errores.length) {
 }
 
 const fn = fs.readFileSync(FN, 'utf8');
-const nuevo = fn.replace(/\/\/ GUION_BASE_INICIO\n[\s\S]*?\n\/\/ GUION_BASE_FIN/,
-  '// GUION_BASE_INICIO\nconst GUION_BASE = ' + JSON.stringify(md.replace(/\r/g, '')) + ';\n// GUION_BASE_FIN');
-if (nuevo === fn && !fn.includes('GUION_BASE_INICIO')) { console.error('No encontré las marcas GUION_BASE en la función'); process.exit(1); }
+// El archivo puede tener fin de línea de Windows (CRLF, por git autocrlf) o LF: se respeta el que tenga
+const nl = fn.includes('\r\n') ? '\r\n' : '\n';
+const marcas = /\/\/ GUION_BASE_INICIO\r?\n[\s\S]*?\r?\n\/\/ GUION_BASE_FIN/;
+if (!marcas.test(fn)) { console.error('No encontré las marcas GUION_BASE en la función'); process.exit(1); }
+const bloque = '// GUION_BASE_INICIO' + nl + 'const GUION_BASE = ' + JSON.stringify(md.replace(/\r/g, '')) + ';' + nl + '// GUION_BASE_FIN';
+const nuevo = fn.replace(marcas, () => bloque);
+// Comprobación: la copia que quedó en la función es exactamente el GUION.md revisado
+const quedo = /const GUION_BASE = (".*");\r?\n\/\/ GUION_BASE_FIN/.exec(nuevo);
+if (!quedo || JSON.parse(quedo[1]) !== md.replace(/\r/g, '')) { console.error('No se pudo actualizar la copia interna del guion'); process.exit(1); }
 fs.writeFileSync(FN, nuevo);
 console.log('GUION.md está bien. Copia interna actualizada en la función.');
 console.log('Para que el bot use el guion nuevo: subí GUION.md a Supabase Storage (bucket "bot") con el nombre guion.md.');

@@ -598,7 +598,11 @@
         temporal._avance = 1;
         if (S.sel === tel) pintarMensajes(false);
         const segundos = a.tipo === "video" ? await Medios.duracionVideo(file) : 0;
-        r = await API.enviarNube(tel, { public_id: sub.public_id, recurso: a.tipo, segundos, texto, nombre: file.name });
+        const datos = { public_id: sub.public_id, recurso: a.tipo, segundos, texto, nombre: file.name };
+        r = await API.enviarNube(tel, datos);
+        // Un video largo puede tardar en comprimirse: se vuelve a pedir (hasta unos 8 minutos en total)
+        for (let i = 0; i < 5 && r && r.pendiente; i++) r = await API.enviarNube(tel, datos);
+        if (r && r.pendiente) throw new Error("Cloudinary sigue comprimiendo el video. Probá mandarlo de nuevo en unos minutos.");
         if (r && r.media_url) { temporal.media_url = r.media_url; temporal.media_nube = r.media_nube || sub.public_id; temporal.media_recurso = a.tipo; }
       } else {
         r = await API.enviarArchivo(tel, file, a.tipo === "audio" ? "" : texto, !!a.voz);

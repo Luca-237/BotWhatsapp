@@ -58,6 +58,7 @@
     if (chat.motivo === "mayorista") out.push("Mayorista");
     if (d.cantidad_id === "ca_1000" || d.cantidad_id === "ca_mas") out.push("Volumen grande");
     if (d.fecha_id === "fe_mes") out.push("Este mes");
+    if (d.bajo_minimo) out.push("Menos de 20 unidades");
     return out;
   }
 
