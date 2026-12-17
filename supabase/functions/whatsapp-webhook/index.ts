@@ -58,7 +58,8 @@ export type Deps = {
   guardar: (mensajes: MensajeWA[], estados: EstadoWA[]) => Promise<string[]>;
   pedir?: typeof fetch;
   leerChat?: (telefono: string) => Promise<EstadoChat>;
-  guardarChat?: (telefono: string, chat: EstadoChat) => Promise<void>;
+  // previo: el estado que tenía al leerla. Devuelve false si mientras tanto cambió (por ejemplo, la tomó un vendedor).
+  guardarChat?: (telefono: string, chat: EstadoChat, previo?: EstadoChat["estado"]) => Promise<boolean | void>;
   leerGuion?: () => Promise<string | null>;
   log?: (...datos: unknown[]) => void;
   // Guarda en Cloudinary (en segundo plano) las fotos y videos nuevos de los clientes
@@ -262,6 +263,8 @@ async function enviarConReintento(cfg: CfgEnvio, para: string, s: Salida, pedir?
 
 // Opciones de cada pregunta: el id es fijo (lo usa la lógica); el texto sale del guion, en el mismo orden
 export const IDS: Record<string, string[]> = {
+  "saludo": ["sa_vendedor"],
+  "cliente que vuelve": ["vu_si", "vu_no", "vu_vendedor"],
   "para quien": ["pq_empresa", "pq_revender", "pq_mi"],
   "productos": ["pr_valijas", "pr_mochilas", "pr_termicos", "pr_accesorios", "pr_gorros", "pr_no_se"],
   "productos: sumar otro": ["pr_listo"],
@@ -271,10 +274,10 @@ const LISTAS = new Set(["productos", "productos: sumar otro"]); // el resto son 
 
 // Todas las secciones que tiene que tener el guion (título sin tildes ni mayúsculas)
 const SECCIONES = [
-  "saludo", "para quien", "respuesta para revender", "respuesta para mi", "empresa", "ciudad",
+  "saludo", "cliente que vuelve", "para quien", "respuesta para revender", "respuesta para mi", "empresa", "ciudad",
   "catalogo", "productos", "productos: sumar otro", "cantidad", "fecha", "logo", "logo: esperando el archivo",
   "logo: recibido", "logo: lo manda despues", "logo: no tiene", "logo: todavia no llego", "condiciones",
-  "pase al equipo", "pase al equipo fuera de horario", "pase por pedido de asesor", "pase porque no entiende",
+  "pase al equipo", "pase al equipo fuera de horario", "pase por pedido de asesor", "pase a un vendedor al inicio", "pase porque no entiende",
   "espera en horario", "espera fuera de horario", "no entendi un texto", "no entendi una opcion",
 ];
 
@@ -381,6 +384,24 @@ export function rangoCantidad(n: number | null): string | null {
   return n <= 20 ? "ca_20" : n <= 50 ? "ca_50" : n <= 200 ? "ca_200" : n <= 1000 ? "ca_1000" : "ca_mas";
 }
 
+// Nombre corto de la empresa: la respuesta a "¿Cómo se llama la empresa y a qué se dedica?" suele traer
+// las dos cosas ("Cindy, se dedica a la reventa"); se queda con lo de antes de la coma o del "se dedica"
+// Pide hablar con una persona: alguna de las palabras del guion, o "vendedor" en cualquiera de sus formas
+// (vendedor, vendedora, vendedores, VENDEDOR, vendedr, bendedor, vendendor...)
+export function pidePersonaEn(texto: string, palabras: string[]): boolean {
+  const s = sinTildes(texto);
+  if (palabras.some((p) => p && s.includes(p))) return true;
+  return s.split(/[^a-zñ0-9]+/).some((w) => /^[bv]en+(de|den)d/.test(w));
+}
+
+export function nombreEmpresa(x: unknown): string {
+  const s = String(x ?? "").replace(/\s+/g, " ").trim();
+  if (!s) return "";
+  const corte = s.search(/[,;(]|\s[-–—]\s|\s(?:que\s+)?(?:se\s+dedica|nos\s+dedicamos|me\s+dedico|somos|dedicad[ao]s?)\b/i);
+  const n = (corte > 0 ? s.slice(0, corte) : s).trim().replace(/[.:]+$/, "");
+  return n.length > 40 ? n.slice(0, 40).trim() : n;
+}
+
 export function armarFicha(d: Obj, telefono: string): string {
   const v = (x: unknown) => (x == null || x === "" ? "—" : String(x));
   return [
@@ -411,9 +432,11 @@ export function avanzar(chat: EstadoChat, e: Entrada, ahora: Date, g: Guion, cat
   const texto = e.texto?.trim() ?? "";
   const abierto = enHorario(ahora, g.horario.desde, g.horario.hasta);
 
-  // Reemplaza {nombre}, {espera} y {horario}; si no hay nombre, borra también la coma de antes
+  // Reemplaza {nombre}, {empresa}, {ciudad}, {espera} y {horario}; si no hay nombre, borra también la coma de antes
   const t = (k: string): string => {
     let s = g.textos[k] ?? "";
+    s = d.ciudad ? s.replace(/\{ciudad\}/g, String(d.ciudad)) : s.replace(/\s+de\s+\{ciudad\}/g, "").replace(/\{ciudad\}/g, "");
+    s = s.replace(/\{empresa\}/g, nombreEmpresa(d.empresa) || "tu empresa");
     s = s.replace(/\{espera\}/g, abierto ? g.textos["espera en horario"] : g.textos["espera fuera de horario"]);
     s = s.replace(/\{horario\}/g, g.horario.texto);
     const n = d.nombre ? String(d.nombre) : "";
@@ -432,19 +455,45 @@ export function avanzar(chat: EstadoChat, e: Entrada, ahora: Date, g: Guion, cat
     return null;
   };
   const reiniciar = (): Resultado => {
+    const antes = { nombre: d.nombre, empresa: d.empresa, ciudad: d.ciudad };
     for (const k of Object.keys(d)) delete d[k];
     d.origen = g.textoAnuncio && sinTildes(texto).includes(g.textoAnuncio) ? "anuncio" : "directo";
-    out.push(msg("saludo"));
+    // Cliente que ya nos dio nombre y empresa en una charla anterior: se lo saluda por el nombre
+    if (antes.nombre && antes.empresa) {
+      d.nombre = antes.nombre; d.empresa = antes.empresa;
+      if (antes.ciudad) d.ciudad = antes.ciudad;
+      d.cliente_conocido = true;
+      out.push(pregunta("cliente que vuelve"));
+      return res("vuelve", "bot");
+    }
+    out.push(pregunta("saludo"));
     return res("nombre", "bot");
   };
 
   // Una persona ya tomó la charla: el bot no se mete
   if (chat.estado === "humano") return res(chat.paso, "humano");
+
+  // Pide un vendedor: con el botón del principio o escribiéndolo (en cualquier momento)
+  const pidePersona = texto !== "" && pidePersonaEn(texto, g.palabrasAsesor);
+  const pideVendedor = e.opcion_id === "sa_vendedor" || e.opcion_id === "vu_vendedor" || pidePersona;
+
   // Arranque (chat nuevo, o cerrado que vuelve a escribir)
-  if (!chat.paso || chat.estado === "cerrado") return reiniciar();
+  if (!chat.paso || chat.estado === "cerrado") {
+    if (!pidePersona) return reiniciar();
+    // Ya en el primer mensaje pide un vendedor: no se le manda el saludo, pasa directo
+    reiniciar(); out.length = 0;
+    out.push(msg("pase a un vendedor al inicio"));
+    return res("derivado", "humano", "parcial");
+  }
+
+  // Al principio (saludo o cliente que vuelve)
+  if ((chat.paso === "nombre" || chat.paso === "vuelve") && pideVendedor) {
+    out.push(msg("pase a un vendedor al inicio"));
+    return res("derivado", "humano", "parcial");
+  }
 
   // Pide una persona en cualquier paso
-  if (texto && g.palabrasAsesor.some((p) => sinTildes(texto).includes(p))) {
+  if (pidePersona) {
     out.push(msg("pase por pedido de asesor"));
     return res("derivado", "humano", "parcial");
   }
@@ -482,6 +531,22 @@ export function avanzar(chat: EstadoChat, e: Entrada, ahora: Date, g: Guion, cat
   };
 
   switch (chat.paso) {
+    // Cliente conocido: "Sí" va directo al catálogo; "No" pregunta para quién y vuelve a pedir empresa y ciudad
+    case "vuelve": {
+      const ops = g.opciones["cliente que vuelve"];
+      let o = elegida("cliente que vuelve");
+      if (!o && libre) {
+        const s = sinTildes(texto);
+        if (/^(si|sip|sii+|dale|claro|obvio|correcto|exacto|asi es)\b/.test(s)) o = ops[0];
+        else if (/^no\b/.test(s)) o = ops[1];
+      }
+      if (!o) return repreguntar("cliente que vuelve");
+      ok();
+      if (o.id === "vu_si") { d.para = g.opciones["para quien"][0].titulo; return mandarCatalogo(); }
+      delete d.empresa; delete d.ciudad; delete d.cliente_conocido;
+      out.push(pregunta("para quien"));
+      return res("para_quien", "bot");
+    }
     case "nombre": {
       if (!esTexto) return pedirTexto();
       ok(); d.nombre = texto.slice(0, 60);
@@ -674,7 +739,9 @@ export async function manejar(req: Request, cfg: Config, deps: Deps): Promise<Re
       const chat = await deps.leerChat(m.telefono);
       const r = avanzar(chat, m, new Date(), g, linkCatalogo(g, cfg.supabaseUrl, cfg.catalogoUrl));
       if (r.evento === "derivado" || r.evento === "parcial" || r.evento === "mayorista") { r.datos.ficha = armarFicha(r.datos, m.telefono); r.datos.motivo = r.evento; }
-      await deps.guardarChat(m.telefono, { paso: r.paso, datos: r.datos, estado: r.estado });
+      if (chat.estado === "humano") continue; // la tiene un vendedor: el bot no toca nada
+      const guardada = await deps.guardarChat(m.telefono, { paso: r.paso, datos: r.datos, estado: r.estado }, chat.estado);
+      if (guardada === false) { log(`chat ${m.telefono.slice(-4)}: la tomó un vendedor, el bot no contesta`); continue; }
       if (r.evento) log(`chat ${m.telefono.slice(-4)}: ${r.evento}`);
       await enviar(m, r.salidas);
     } catch (e) {
@@ -761,10 +828,13 @@ if (D && D.serve) {
         if (error) throw new Error(error.message);
         return { paso: data?.paso ?? null, datos: data?.datos ?? {}, estado: data?.estado ?? "bot" };
       },
-      guardarChat: async (telefono, chat) => {
-        const { error } = await (await base()).from("wa_chats")
+      guardarChat: async (telefono, chat, previo) => {
+        let q = (await base()).from("wa_chats")
           .update({ paso: chat.paso, datos: chat.datos, estado: chat.estado, actualizado_en: new Date().toISOString() }).eq("telefono", telefono);
+        if (previo) q = q.eq("estado", previo); // si un vendedor la tomó mientras el bot pensaba, no se pisa
+        const { data, error } = await q.select("telefono");
         if (error) throw new Error(error.message);
+        return (data ?? []).length > 0;
       },
       leerGuion: async () => {
         const url = D.env.get("SUPABASE_URL");
@@ -799,5 +869,5 @@ if (D && D.serve) {
 
 // ---------- Copia interna del guion (la genera `npm run guion` a partir de GUION.md; no editar a mano) ----------
 // GUION_BASE_INICIO
-const GUION_BASE = "# Guion del bot de personalizados\n\n> **Cómo editar este archivo**\n> - Cambiá los textos que están debajo de cada título. **No cambies los títulos** (las líneas que empiezan con `##`): el bot los usa para saber qué texto es cada uno.\n> - Las líneas que empiezan con `- ` son las **opciones** (botones o listas). Podés cambiarles el texto, pero **no agregar ni quitar** opciones.\n> - Cantidad y Fecha no tienen opciones: el cliente las escribe como quiera.\n> - Largo máximo: botones **20 caracteres**, opciones de lista **24**, cada mensaje **1.024**.\n> - `{nombre}` se reemplaza por el nombre del cliente. Si todavía no lo dijo, se borra solo (y la coma de antes también).\n> - `{producto}` (solo en \"Productos: sumar otro\") se reemplaza por el producto que el cliente acaba de elegir.\n> - `{espera}` se reemplaza por \"Espera en horario\" o \"Espera fuera de horario\" según la hora.\n> - Las líneas que empiezan con `>` son notas para quien edita: el bot no las lee.\n> - Antes de publicarlo, corré `npm run guion` para revisar que esté todo bien. Después subilo a Supabase (ver PUESTA-EN-MARCHA.md).\n\n## Configuración\n- Catálogo: catalogo.pdf\n- Nombre del catálogo: Catálogo de personalizados.pdf\n- Horario de atención: 09:00 a 16:50\n- Palabras para pedir una persona: asesor, hablar con alguien, una persona, humano, vendedor\n- Texto del anuncio: quiero info de productos personalizados\n- Botón de las listas: Ver opciones\n\n> Catálogo: si es un nombre de archivo, se busca en Supabase Storage (carpeta \"bot\"). También puede ser un link completo (https://...). Si se deja vacío, el bot no manda PDF.\n> Horario de atención: de lunes a viernes, hora de Buenos Aires.\n\n## Saludo\n¡Hola! 👋 Soy el asistente de Cindy Mayorista. Te ayudo con los productos personalizados con el logo de tu empresa. ¿Cómo te llamás?\n\n## Para quién\n¡Gracias, {nombre}! Para orientarte mejor: ¿para quién son los productos?\n- Para mi empresa\n- Para revender\n- Para mí\n\n## Respuesta para revender\n¡Genial! Para comprar para tu negocio te paso con nuestra atención mayorista.\n\n## Respuesta para mí\n¡Gracias por escribirnos! Por ahora los personalizados los hacemos solo para empresas. Si en algún momento lo necesitás para tu empresa, escribinos y lo vemos 😊\n\n## Empresa\n¿Cómo se llama la empresa y a qué se dedica?\n\n## Ciudad\n¿De qué ciudad nos escribís?\n\n## Catálogo\nTe paso el catálogo de artículos personalizables 👇 Son ejemplos de trabajos que ya hicimos y productos disponibles para la personalización.\n\n## Productos\n¿Qué productos te interesan más? Podés elegir varios, de a uno.\n- Valijas y bolsos\n- Mochilas\n- Térmicos y botellas\n- Accesorios de viaje\n- Gorros\n- Todavía no sé\n\n## Productos: sumar otro\nAnoté {producto}. ¿Querés sumar otro?\n- Listo, seguimos\n\n> En \"sumar otro\" se muestran los productos que todavía no eligió y, al final, la opción de arriba para seguir.\n\n## Cantidad\n¿Cuántas unidades necesitás? El mínimo es de 20 unidades: a partir de ahí escribime la cantidad que quieras.\n\n## Fecha\n¿Para qué fecha lo necesitás?\n\n## Logo\n¿Tenés el logo de la empresa? Si podés, mandalo por acá (lo ideal es PDF, AI o PNG con fondo transparente).\n- Lo mando ahora\n- Lo mando después\n- No tengo logo\n\n## Logo: esperando el archivo\nDale, mandalo por acá cuando quieras 📎\n\n## Logo: recibido\n¡Recibido! 🙌\n\n## Logo: lo manda después\nDale, se lo podés mandar después a quien te atienda.\n\n## Logo: no tiene\nNo hay problema, lo vemos juntos.\n\n## Logo: todavía no llegó\nEstoy esperando el archivo del logo 📎 Si preferís, mandalo después a quien te atienda.\n\n## Condiciones\nAsí trabajamos los personalizados:\n1️⃣ Elegís los productos\n2️⃣ Nos mandás el logo\n3️⃣ Te mostramos cómo queda antes de producir\n4️⃣ Producimos y te lo enviamos\n\nLos precios son + IVA y te armamos una propuesta a medida según productos y cantidades. Enviamos a todo el país por el transporte que elijas.\n\n## Pase al equipo\n¡Listo, {nombre}! Ya le pasé todo a nuestro equipo de ventas. En breve te escribe una persona para mandarte la propuesta 🧡\n\n## Pase al equipo fuera de horario\n¡Listo, {nombre}! Ya le pasé todo a nuestro equipo. {espera}\n\n## Pase por pedido de asesor\n¡Dale, {nombre}! Te paso con una persona del equipo con lo que ya me contaste. {espera}\n\n## Pase porque no entiende\nDisculpá, {nombre}, te paso con una persona del equipo para seguir. {espera}\n\n## Espera en horario\nEn breve te escribe.\n\n## Espera fuera de horario\nAhora estamos fuera de horario (atendemos de lunes a viernes de {horario}): te escribimos el próximo día hábil a primera hora.\n\n## No entendí un texto\nPerdón, no pude entenderlo. ¿Me lo escribís?\n\n## No entendí una opción\nPerdón, no te entendí. Elegí una de las opciones 👇\n";
+const GUION_BASE = "# Guion del bot de personalizados\n\n> **Cómo editar este archivo**\n> - Cambiá los textos que están debajo de cada título. **No cambies los títulos** (las líneas que empiezan con `##`): el bot los usa para saber qué texto es cada uno.\n> - Las líneas que empiezan con `- ` son las **opciones** (botones o listas). Podés cambiarles el texto, pero **no agregar ni quitar** opciones.\n> - Cantidad y Fecha no tienen opciones: el cliente las escribe como quiera.\n> - Largo máximo: botones **20 caracteres**, opciones de lista **24**, cada mensaje **1.024**.\n> - `{nombre}` se reemplaza por el nombre del cliente. Si todavía no lo dijo, se borra solo (y la coma de antes también).\n> - `{empresa}` y `{ciudad}` (solo en \"Cliente que vuelve\") se reemplazan por la empresa y la ciudad que dio la vez anterior.\n> - `{producto}` (solo en \"Productos: sumar otro\") se reemplaza por el producto que el cliente acaba de elegir.\n> - `{espera}` se reemplaza por \"Espera en horario\" o \"Espera fuera de horario\" según la hora.\n> - Las líneas que empiezan con `>` son notas para quien edita: el bot no las lee.\n> - Antes de publicarlo, corré `npm run guion` para revisar que esté todo bien. Después subilo a Supabase (ver PUESTA-EN-MARCHA.md).\n\n## Configuración\n- Catálogo: catalogo.pdf\n- Nombre del catálogo: Catálogo de personalizados.pdf\n- Horario de atención: 09:00 a 16:50\n- Palabras para pedir una persona: asesor, hablar con alguien, una persona, humano, vendedor\n- Texto del anuncio: quiero info de productos personalizados\n- Botón de las listas: Ver opciones\n\n> Catálogo: si es un nombre de archivo, se busca en Supabase Storage (carpeta \"bot\"). También puede ser un link completo (https://...). Si se deja vacío, el bot no manda PDF.\n> Horario de atención: de lunes a viernes, hora de Buenos Aires.\n\n## Saludo\n¡Hola! 👋 Soy el asistente de Cindy Mayorista. Te ayudo con los productos personalizados con el logo de tu empresa. ¿Cómo te llamás?\n\nSi preferís hablar directamente con un vendedor, tocá el botón 👇 o escribí *vendedor* en cualquier momento de la charla.\n- Hablar con vendedor\n\n> El cliente puede escribir su nombre o tocar el botón para pasar directo con una persona del equipo. Si en cualquier paso escribe \"vendedor\" (o vendedora, vendedores, con errores de tipeo como \"bendedor\") o alguna de las palabras de la configuración, el bot lo pasa con el equipo.\n\n## Cliente que vuelve\n¡Hola, {nombre} de {ciudad}! 👋 ¿Vas a hacer un pedido para {empresa}?\n\nSi en algún momento querés hablar con un vendedor, escribí *vendedor*.\n- Sí\n- No, es otra empresa\n- Hablar con vendedor\n\n> Se usa cuando escribe alguien que en una charla anterior ya dio su nombre y su empresa (se reconoce por el número). Con \"Sí\" pasa directo al catálogo; con \"No\" pregunta para quién son los productos y vuelve a pedir empresa y ciudad.\n\n## Para quién\n¡Gracias, {nombre}! Para orientarte mejor: ¿para quién son los productos?\n- Para mi empresa\n- Para revender\n- Para mí\n\n## Respuesta para revender\n¡Genial! Para comprar para tu negocio te paso con nuestra atención mayorista.\n\n## Respuesta para mí\n¡Gracias por escribirnos! Por ahora los personalizados los hacemos solo para empresas. Si en algún momento lo necesitás para tu empresa, escribinos y lo vemos 😊\n\n## Empresa\n¿Cómo se llama la empresa y a qué se dedica?\n\n## Ciudad\n¿De qué ciudad nos escribís?\n\n## Catálogo\nTe paso el catálogo de artículos personalizables 👇 Son ejemplos de trabajos que ya hicimos y productos disponibles para la personalización.\n\n## Productos\n¿Qué productos te interesan más? Podés elegir varios, de a uno.\n- Valijas y bolsos\n- Mochilas\n- Térmicos y botellas\n- Accesorios de viaje\n- Gorros\n- Todavía no sé\n\n## Productos: sumar otro\nAnoté {producto}. ¿Querés sumar otro?\n- Listo, seguimos\n\n> En \"sumar otro\" se muestran los productos que todavía no eligió y, al final, la opción de arriba para seguir.\n\n## Cantidad\n¿Cuántas unidades necesitás? El mínimo es de 20 unidades: a partir de ahí escribime la cantidad que quieras.\n\n## Fecha\n¿Para qué fecha lo necesitás?\n\n## Logo\n¿Tenés el logo de la empresa? Si podés, mandalo por acá (lo ideal es PDF, AI o PNG con fondo transparente).\n- Lo mando ahora\n- Lo mando después\n- No tengo logo\n\n## Logo: esperando el archivo\nDale, mandalo por acá cuando quieras 📎\n\n## Logo: recibido\n¡Recibido! 🙌\n\n## Logo: lo manda después\nDale, se lo podés mandar después a quien te atienda.\n\n## Logo: no tiene\nNo hay problema, lo vemos juntos.\n\n## Logo: todavía no llegó\nEstoy esperando el archivo del logo 📎 Si preferís, mandalo después a quien te atienda.\n\n## Condiciones\nAsí trabajamos los personalizados:\n1️⃣ Elegís los productos\n2️⃣ Nos mandás el logo\n3️⃣ Te mostramos cómo queda antes de producir\n4️⃣ Producimos y te lo enviamos\n\nLos precios son + IVA y te armamos una propuesta a medida según productos y cantidades. Enviamos a todo el país por el transporte que elijas.\n\n## Pase al equipo\n¡Listo, {nombre}! Ya le pasé todo a nuestro equipo de ventas. En breve te escribe una persona para mandarte la propuesta 🧡\n\n## Pase al equipo fuera de horario\n¡Listo, {nombre}! Ya le pasé todo a nuestro equipo. {espera}\n\n## Pase por pedido de asesor\n¡Dale, {nombre}! Te paso con una persona del equipo con lo que ya me contaste. {espera}\n\n## Pase a un vendedor al inicio\n¡Dale, {nombre}! Te paso con una persona del equipo de ventas. {espera}\n\n> Se usa cuando el cliente toca \"Hablar con vendedor\" en el saludo (o en \"Cliente que vuelve\"), o escribe que quiere hablar con alguien antes de empezar.\n\n## Pase porque no entiende\nDisculpá, {nombre}, te paso con una persona del equipo para seguir. {espera}\n\n## Espera en horario\nEn breve te escribe.\n\n## Espera fuera de horario\nAhora estamos fuera de horario (atendemos de lunes a viernes de {horario}): te escribimos el próximo día hábil a primera hora.\n\n## No entendí un texto\nPerdón, no pude entenderlo. ¿Me lo escribís?\n\n## No entendí una opción\nPerdón, no te entendí. Elegí una de las opciones 👇\n";
 // GUION_BASE_FIN

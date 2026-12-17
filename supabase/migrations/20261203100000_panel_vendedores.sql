@@ -218,7 +218,8 @@ $$;
 -- ---------------------------------------------------------------------
 -- 4) Lista de la bandeja
 -- ---------------------------------------------------------------------
-create or replace view public.wa_chats_panel with (security_invoker = true) as
+drop view if exists public.wa_chats_panel;
+create view public.wa_chats_panel with (security_invoker = true) as
 select c.telefono, c.nombre, c.estado, c.paso, c.datos, c.ultimo_entrante_en, c.creado_en, c.actualizado_en,
        c.derivado_en, c.asignado_a, c.tomado_en, c.cerrado_en, c.motivo,
        coalesce(nullif(v.nombre, ''), v.usuario) as asignado_nombre,

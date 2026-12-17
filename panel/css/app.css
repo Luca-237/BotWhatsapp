@@ -401,3 +401,13 @@ body:has(#adjunto:not([hidden])) .toast { bottom:170px; }
 .progreso { display:block; height:4px; margin-top:6px; border-radius:2px; background:var(--linea); overflow:hidden; }
 .progreso i { display:block; height:100%; background:var(--naranja); transition:width 120ms linear; }
 .progreso-txt { display:block; margin-top:4px; font-size:12px; color:var(--muted); }
+
+/* Sin saltos al scrollear: fotos y videos ocupan siempre la misma caja (cargando o cargados) */
+.foto { width:min(260px, 100%); max-width:none; aspect-ratio:1 / 1; background:var(--hover); }
+.foto img { width:100%; height:100%; max-height:none; object-fit:cover; }
+.foto.vacia { justify-content:center; flex-direction:column; text-align:center; padding:12px; }
+.video { width:min(260px, 100%); max-width:none; aspect-ratio:1 / 1; max-height:none; object-fit:contain; }
+.video-tapa { width:min(260px, 100%); height:auto; aspect-ratio:1 / 1; }
+.audio { min-height:40px; }
+/* Mientras se scrollea con el dedo, el navegador no tiene que esperar a la página */
+.mensajes { overscroll-behavior:contain; -webkit-overflow-scrolling:touch; }

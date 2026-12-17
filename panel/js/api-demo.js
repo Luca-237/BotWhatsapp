@@ -53,6 +53,10 @@
   chats.push({ telefono: "5493517778899", nombre: "Lucía", estado: "bot", paso: "ciudad", datos: { nombre: "Lucía" }, ultimo_entrante_en: hace(1), creado_en: hace(3), actualizado_en: hace(1), derivado_en: null, asignado_a: null, tomado_en: null, cerrado_en: null, motivo: null });
   msgs.push({ wamid: wid(), telefono: "5493517778899", direccion: "entrante", tipo: "text", texto: "Hola!", enviado_en: hace(3), autor: null, crudo: {} });
   msgs.push({ wamid: wid(), telefono: "5493517778899", direccion: "saliente", tipo: "text", texto: "¿De qué ciudad nos escribís?", enviado_en: hace(1), autor: null, crudo: {} });
+  // Una con el bot en la que el cliente no contesta hace 7 min: aparece en la cola como "No le contesta al bot"
+  chats.push({ telefono: "5493516660011", nombre: "Tomás", estado: "bot", paso: "cantidad", datos: { nombre: "Tomás", empresa: "Ferretería Sur", ciudad: "Río Cuarto" }, ultimo_entrante_en: hace(8), creado_en: hace(12), actualizado_en: hace(7), derivado_en: null, asignado_a: null, tomado_en: null, cerrado_en: null, motivo: null, revisado_en: null });
+  msgs.push({ wamid: wid(), telefono: "5493516660011", direccion: "entrante", tipo: "text", texto: "Mochilas", enviado_en: hace(8), autor: null, crudo: {} });
+  msgs.push({ wamid: wid(), telefono: "5493516660011", direccion: "saliente", tipo: "text", texto: "¿Cuántas unidades necesitás? El mínimo es de 20 unidades.", enviado_en: hace(7), autor: null, crudo: {} });
 
   const nombreDe = (id) => (VEND.find((v) => v.id === id) || {}).nombre || null;
   function fila(c) {
@@ -138,11 +142,19 @@
     async tomar(t) {
       await esperar(200);
       const c = buscar(t);
-      if (c.estado !== "humano") throw new Error("Esta charla ya no está esperando a una persona");
       if (c.asignado_a) throw new Error("Ya la tomó " + nombreDe(c.asignado_a));
-      cambiar(c, { asignado_a: YO.id, tomado_en: new Date().toISOString() });
+      if (!(c.estado === "humano" || (c.estado === "bot" && c.paso))) throw new Error("Esta charla ya no está esperando a una persona");
+      const ahora = new Date().toISOString();
+      if (c.estado === "bot") cambiar(c, { estado: "humano", motivo: "tomado", derivado_en: ahora, asignado_a: YO.id, tomado_en: ahora });
+      else cambiar(c, { asignado_a: YO.id, tomado_en: ahora });
       return c;
     },
+    async devolverBot(t) {
+      const c = buscar(t);
+      if ((c.asignado_a !== YO.id && YO.rol === "vendedor") || !c.paso || c.paso === "derivado" || c.paso === "fin") throw new Error("Solo se puede devolver al bot una charla que tengas vos y en la que el bot no haya terminado el guion");
+      cambiar(c, { estado: "bot", asignado_a: null, tomado_en: null, revisado_en: new Date().toISOString() }); return c;
+    },
+    async dejarConBot(t) { const c = buscar(t); if (c.estado !== "bot") throw new Error("Esta charla ya no la está atendiendo el bot"); cambiar(c, { revisado_en: new Date().toISOString() }); return c; },
     async soltar(t) { const c = buscar(t); if (c.asignado_a !== YO.id && YO.rol === "vendedor") throw new Error("No podés soltar esta charla"); cambiar(c, { asignado_a: null, tomado_en: null }); return c; },
     async cerrar(t) { const c = buscar(t); if (c.asignado_a !== YO.id && YO.rol === "vendedor") throw new Error("Solo puede cerrarla quien la tomó (o un supervisor)"); cambiar(c, { estado: "cerrado", asignado_a: null, cerrado_en: new Date().toISOString() }); return c; },
     async enviar(t, texto) {

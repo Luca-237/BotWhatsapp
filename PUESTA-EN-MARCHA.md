@@ -212,3 +212,39 @@ Pasos, en este orden:
 4. Publicar el panel en Ferozo.
 5. Probar desde un celular: mandar una foto, un video del iPhone (.MOV) y recibir una foto del cliente; en Cloudinary tienen que aparecer en `bandeja-whatsapp/salientes` y `bandeja-whatsapp/entrantes`.
 - Videos (04/12/2026): Meta rechaza con error 131053 los H.264 con B-frames, así que se pide perfil Baseline (`vc_h264:baseline:3.1`). La primera vez que se pide un video, Cloudinary lo entrega en pedazos mientras comprime; la función espera hasta tener el MP4 terminado y, si tarda, responde `pendiente` y la bandeja vuelve a pedirlo. Si un video no llega, mirar `wa_estados` (estado `failed` y `errores`).
+
+## Pasar al número real 353 479-5932: lista de pendientes (04/12/2026)
+
+### A. Antes del cambio (no rompe nada, se puede hacer ya)
+- [ ] Publicar la bandeja en Ferozo (versión 20261204.5) y probarla en un celular: fotos, video de iPhone, nota de voz, sin saltos al scrollear.
+- [ ] Charla de prueba completa con el guion nuevo (productos de a uno, cantidad y fecha escritas) desde el número de prueba.
+- [ ] Equipo: que Julieta, Luciano y quien atienda entren una vez con su cuenta Cindy y activarlos en Equipo (rol vendedor o supervisor).
+- [ ] Chip 353 479-5932: confirmar que NO tiene WhatsApp ni WhatsApp Business instalado (si lo tuvo, borrar la cuenta desde la app) y que recibe SMS y llamadas. Buzón de voz apagado.
+- [ ] Meta, WhatsApp Manager: cargar un medio de pago (hace falta para lo que se cobra: más de 1.000 mensajes de servicio por mes y plantillas).
+- [ ] Tener a mano la URL de la política de privacidad de cindymayorista.com.ar (la pide el modo Live).
+- [ ] Revisar que `catalogo.pdf` del bucket "bot" sea el catálogo vigente.
+- [ ] Decidir el plan de Supabase del bot (el gratis pausa proyectos sin uso; con el bot en producción conviene no depender de eso).
+- [ ] Opcional: instancia Production de Clerk (hoy la bandeja usa la Development, la misma de los otros programas).
+
+### B. El día del cambio (en este orden)
+1. [ ] WhatsApp Manager, Números de teléfono, Agregar: nombre visible "Cindy Mayorista" y categoría. Meta revisa el nombre.
+2. [ ] Verificar con el código que llega al chip (SMS o llamada).
+3. [ ] Registrar el número por API con un PIN de 6 dígitos (verificación en dos pasos). El PIN va al gestor de contraseñas. Tope: 10 intentos cada 72 h.
+4. [ ] Dar al usuario del sistema `bot-whatsapp` control total de la cuenta de WhatsApp del número real. Si al mandar Meta responde error de permisos, generar un token nuevo y cargarlo en `WA_TOKEN`.
+5. [ ] Suscribir la app a esa cuenta: `POST <id de la cuenta de WhatsApp>/subscribed_apps` y confirmar con GET. Sin esto los mensajes no llegan (ya pasó con el de prueba).
+6. [ ] Pasar la app a modo Live.
+7. [ ] Secretos de Supabase: `WA_PHONE_NUMBER_ID` = id del número real (así se ignoran los avisos del de prueba) y `WA_ECO` borrado o distinto de "1".
+
+### C. Probar con el número real
+- [ ] Escribir al 353 479-5932 desde un celular personal (ya no hace falta la lista de destinatarios): guion completo hasta el pase al equipo.
+- [ ] En la bandeja: tomar la charla, responder texto, foto, video y nota de voz.
+- [ ] Revisar `wa_estados`: ningún `failed` (si hay, el motivo está en `errores`).
+
+### D. Después
+- [ ] Anuncios: que los de "clic a WhatsApp" apunten al número nuevo y que el mensaje precargado coincida con "Texto del anuncio" del guion ("quiero info de productos personalizados").
+- [ ] Perfil del negocio: foto, descripción, horario y web.
+- [ ] Plantilla (utility) para retomar charlas pasadas las 24 h: crearla en Meta y esperar la aprobación. La bandeja todavía no manda plantillas: falta programarlo.
+- [ ] Borrar de la base las charlas de prueba (wa_chats, wa_mensajes, wa_estados del número de prueba), con confirmación.
+- [ ] Mauricio: portfolio de Meta que se usa y quién más queda de administrador (pregunta abierta en el inbox del vault).
+
+Desde que el número queda registrado en la API, ya no se puede usar en la app de WhatsApp: se atiende solo desde la bandeja.

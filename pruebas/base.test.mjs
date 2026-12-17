@@ -288,3 +288,34 @@ test('configuración: cancelar una autorización', async () => {
   const [f] = await como(token('user_fede', { username: 'fede' }), 'select * from wa_entrar()');
   assert.deepEqual([f.rol, f.activo], ['vendedor', false]);
 });
+
+test('tomar en cualquier momento: el bot queda sin efecto y se puede devolver al bot donde quedó', async () => {
+  const T2 = '5493534222222';
+  await como(V.luca, `select wa_equipo_cambiar($1, 'vendedor', true)`, [V.ana]);
+  await db.query(`insert into wa_chats (telefono, nombre) values ($1, 'Cliente 2') on conflict do nothing`, [T2]);
+  await db.query(`update wa_chats set estado = 'bot', paso = 'cantidad', datos = '{"nombre":"Cliente 2"}' where telefono = $1`, [T2]);
+  // Con el bot: la toma Ana
+  const [r] = await como(V.ana, 'select * from wa_tomar($1)', [T2]);
+  assert.deepEqual([r.estado, r.asignado_a, r.motivo, r.paso], ['humano', V.ana, 'tomado', 'cantidad']);
+  await assert.rejects(como(V.beto, 'select wa_tomar($1)', [T2]), /Ya la tomó Ana/);
+  // Solo quien la tiene (o un supervisor) la devuelve al bot, y sigue en el mismo paso
+  await assert.rejects(como(V.beto, 'select wa_devolver_bot($1)', [T2]), /Solo se puede devolver/);
+  const [d] = await como(V.ana, 'select * from wa_devolver_bot($1)', [T2]);
+  assert.deepEqual([d.estado, d.asignado_a, d.paso], ['bot', null, 'cantidad']);
+  assert.ok(d.revisado_en);
+  // Si el bot ya terminó (derivado), no se devuelve: se suelta a la cola o se cierra
+  await db.query(`update wa_chats set estado = 'humano', paso = 'derivado' where telefono = $1`, [T2]);
+  await como(V.ana, 'select wa_tomar($1)', [T2]);
+  await assert.rejects(como(V.ana, 'select wa_devolver_bot($1)', [T2]), /Solo se puede devolver/);
+  // "Dejar con el bot" solo marca que alguien lo vio
+  await como(V.ana, 'select wa_cerrar($1)', [T2]);
+  await db.query(`update wa_chats set estado = 'bot', paso = 'fecha', revisado_en = null where telefono = $1`, [T2]);
+  const [x] = await como(V.beto, 'select * from wa_dejar_con_bot($1)', [T2]);
+  assert.deepEqual([x.estado, x.asignado_a], ['bot', null]);
+  assert.ok(x.revisado_en);
+  assert.ok((await como(V.beto, 'select revisado_en from wa_chats_panel where telefono = $1', [T2]))[0].revisado_en);
+  // El bot deriva por su cuenta: va a la cola sin dueño, como siempre
+  await db.query(`update wa_chats set estado = 'humano', paso = 'derivado', datos = '{"motivo":"derivado"}' where telefono = $1`, [T2]);
+  const c = await uno('select asignado_a, motivo from wa_chats where telefono = $1', [T2]);
+  assert.deepEqual([c.asignado_a, c.motivo], [null, 'derivado']);
+});

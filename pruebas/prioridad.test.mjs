@@ -41,3 +41,30 @@ test('etiquetas y textos', () => {
   assert.equal(P.textoVentana(chat({ ultimo_entrante_en: hace(60) }), AHORA), 'Podés escribirle libremente durante 23 h 0 min');
   assert.match(P.textoVentana(chat({ ultimo_entrante_en: hace(25 * 60) }), AHORA), /plantilla aprobada/);
 });
+
+test('cliente que no le contesta al bot hace 5 min: entra a la cola hasta que alguien la deja con el bot', () => {
+  const ahora = Date.parse('2026-12-17T15:00:00Z');
+  const hace = (m) => new Date(ahora - m * 60e3).toISOString();
+  const c = { estado: 'bot', paso: 'cantidad', ultimo_direccion: 'saliente', ultimo_en: hace(6), ultimo_entrante_en: hace(7), datos: {} };
+  assert.equal(P.sinRespuesta(c, ahora), true);
+  assert.equal(P.enCola(c, ahora), true);
+  assert.equal(P.nivel(c, ahora), 'amarillo');
+  assert.deepEqual(P.etiquetas(c, ahora), ['No le contesta al bot']);
+  assert.equal(P.sinRespuesta({ ...c, ultimo_en: hace(4) }, ahora), false);              // todavía no pasaron 5 min
+  assert.equal(P.sinRespuesta({ ...c, ultimo_direccion: 'entrante' }, ahora), false);    // el que espera es el bot
+  assert.equal(P.sinRespuesta({ ...c, revisado_en: hace(1) }, ahora), false);            // "Dejar con el bot"
+  assert.equal(P.sinRespuesta({ ...c, revisado_en: hace(30) }, ahora), true);            // hubo mensajes después
+  assert.equal(P.sinRespuesta({ ...c, ultimo_en: hace(25 * 60) }, ahora), false);        // pasó un día: ya no avisa
+  // Las derivadas van antes en la cola aunque sean más nuevas
+  const derivada = { estado: 'humano', asignado_a: null, derivado_en: hace(1), datos: {} };
+  assert.deepEqual(P.ordenarCola([c, derivada], ahora), [derivada, c]);
+});
+
+test('tomar en cualquier momento y soltar de vuelta al bot', () => {
+  assert.equal(P.sePuedeTomar({ estado: 'bot', paso: 'productos' }), true);
+  assert.equal(P.sePuedeTomar({ estado: 'bot', paso: null }), false);
+  assert.equal(P.sePuedeTomar({ estado: 'humano', asignado_a: 'user_x' }), false);
+  assert.equal(P.sePuedeTomar({ estado: 'cerrado', paso: 'fin' }), false);
+  assert.equal(P.vuelveAlBot({ estado: 'humano', paso: 'productos' }), true);
+  assert.equal(P.vuelveAlBot({ estado: 'humano', paso: 'derivado' }), false);
+});

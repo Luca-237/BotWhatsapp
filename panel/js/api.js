@@ -85,6 +85,8 @@
     async equipoCambiar(id, rol, activo) { return chequear(await sb.rpc("wa_equipo_cambiar", { p_clerk_id: id, p_rol: rol, p_activo: activo })); },
     async tomar(t) { return chequear(await sb.rpc("wa_tomar", { p_telefono: t })); },
     async soltar(t) { return chequear(await sb.rpc("wa_soltar", { p_telefono: t })); },
+    async devolverBot(t) { return chequear(await sb.rpc("wa_devolver_bot", { p_telefono: t })); },
+    async dejarConBot(t) { return chequear(await sb.rpc("wa_dejar_con_bot", { p_telefono: t })); },
     async cerrar(t) { return chequear(await sb.rpc("wa_cerrar", { p_telefono: t })); },
     async enviar(telefono, texto) { return await panel({ accion: "enviar", telefono, texto }); },
     // ---------- Cloudinary: fotos y videos guardados y comprimidos ----------

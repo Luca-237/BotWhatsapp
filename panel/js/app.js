@@ -12,12 +12,28 @@
 
   // Pinta cambiando solo lo que cambió (en vez de reescribir todo): no hay parpadeo, las fotos ya cargadas no se
   // recargan, un audio que se está escuchando no se corta y no se pierde el scroll ni el hover.
+  // Los nodos con data-k (cada mensaje, cada día) se reconocen por esa clave y no por su posición: si entra un
+  // mensaje en el medio (por ejemplo al resincronizar), se agrega solo ese y los demás no se tocan ni se recargan.
   function igual(v, n) { return v.nodeType === n.nodeType && (v.nodeType === 1 ? v.outerHTML === n.outerHTML : v.nodeValue === n.nodeValue); }
+  const clave = (x) => (x && x.nodeType === 1 ? x.getAttribute("data-k") : null);
   function sincronizar(el, nuevos) {
-    const viejos = Array.from(el.childNodes);
+    const nuevasClaves = new Set(nuevos.map(clave).filter(Boolean));
     let cambio = false;
     nuevos.forEach((n, i) => {
-      const v = viejos[i];
+      const kn = clave(n);
+      let v = el.childNodes[i];
+      if (kn && v && clave(v) !== kn) {
+        const mismo = Array.from(el.childNodes).slice(i + 1).find((x) => clave(x) === kn);
+        if (mismo) {
+          // Se van los que quedaron en el medio y ya no están; si hay otros, se trae este a su lugar
+          while (el.childNodes[i] !== mismo && !nuevasClaves.has(clave(el.childNodes[i]))) { el.removeChild(el.childNodes[i]); cambio = true; }
+          if (el.childNodes[i] !== mismo) { el.insertBefore(mismo, el.childNodes[i]); cambio = true; }
+        } else if (nuevasClaves.has(clave(v))) {
+          el.insertBefore(n, v); cambio = true; return;          // uno nuevo en el medio
+        }
+        // Si no, el viejo se va y este es nuevo: se actualiza en el lugar (un mensaje temporal que ya tiene su id)
+      }
+      v = el.childNodes[i];
       if (!v) { el.appendChild(n); cambio = true; return; }
       if (igual(v, n)) return;
       cambio = true;
@@ -26,7 +42,7 @@
       for (const at of Array.from(n.attributes)) if (v.getAttribute(at.name) !== at.value) v.setAttribute(at.name, at.value);
       sincronizar(v, Array.from(n.childNodes));
     });
-    for (let i = viejos.length - 1; i >= nuevos.length; i--) { el.removeChild(viejos[i]); cambio = true; }
+    while (el.childNodes.length > nuevos.length) { el.removeChild(el.lastChild); cambio = true; }
     return cambio;
   }
   function ponerHtml(el, html) {
@@ -67,7 +83,7 @@
     return d.toLocaleDateString("es-AR", { weekday: "long", day: "numeric", month: "long" });
   }
   function puntoEstado(c) {
-    if (c.estado === "humano" && !c.asignado_a) return P.nivel(c, Date.now());
+    if (P.enCola(c, Date.now())) return P.nivel(c, Date.now());
     if (c.estado === "humano") return "naranja";
     return "gris";
   }
@@ -114,14 +130,16 @@
   function itemHtml(c) {
     const ahora = Date.now();
     const d = c.datos || {};
-    const enCola = P.enCola(c);
+    const enCola = P.enCola(c, ahora);
     let lado;
     if (enCola) {
       const nv = P.nivel(c, ahora);
-      lado = `<span class="espera ${nv}" title="Esperando desde que el bot la derivó">${I("reloj")}${esc(P.hace(c.derivado_en, ahora))}</span>`;
+      const sr = P.sinRespuesta(c, ahora);
+      lado = `<span class="espera ${nv}" title="${sr ? "El cliente no le contesta al bot desde hace" : "Esperando desde que el bot la derivó"}">${I("reloj")}${esc(P.hace(P.esperaDesde(c, ahora), ahora))}</span>`;
     } else lado = `<span>${esc(P.hace(c.ultimo_en || c.actualizado_en, ahora))}</span>`;
     let chips = "";
     if (enCola) chips = P.etiquetas(c, ahora).map((e) => `<span class="chip ${/Ventana|persona/.test(e) ? "rojo" : "naranja"}">${esc(e)}</span>`).join("");
+    else if (c.estado === "humano" && c.motivo === "tomado" && c.asignado_a === S.yo.id) chips = `<span class="chip naranja">Mía · tomada del bot</span>`;
     else if (c.estado === "humano") chips = `<span class="chip ${c.asignado_a === S.yo.id ? "naranja" : ""}">${c.asignado_a === S.yo.id ? "Mía" : "De " + esc(c.asignado_nombre || "otra persona")}</span>`;
     else chips = `<span class="chip">${c.estado === "bot" ? "Con el bot" : "Cerrada"}</span>`;
     const quien = c.ultimo_direccion !== "saliente" ? "" : !c.ultimo_autor ? "Bot: " : c.ultimo_autor === S.yo.id ? "Vos: " : ((S.vendedores.get(c.ultimo_autor) || {}).nombre || "Vendedor") + ": ";
@@ -142,7 +160,7 @@
     Alertas.titulo(cola.length);
     if (!S.cargado) return;
     if (!l.length) {
-      const txt = S.buscar ? "No hay charlas que coincidan." : S.filtro === "cola" ? "No hay nadie esperando. Cuando el bot derive una charla, aparece acá y suena la alerta." : S.filtro === "mias" ? "No tenés charlas tomadas." : "Todavía no hay charlas.";
+      const txt = S.buscar ? "No hay charlas que coincidan." : S.filtro === "cola" ? "No hay nadie esperando. Cuando el bot derive una charla, o un cliente deje de contestarle al bot por 5 min, aparece acá y suena la alerta." : S.filtro === "mias" ? "No tenés charlas tomadas." : "Todavía no hay charlas.";
       ponerHtml($("lista"), `<div class="vacio">${I(S.filtro === "cola" ? "bandeja" : "charla")}${esc(txt)}</div>`);
       return;
     }
@@ -199,7 +217,7 @@
     av.innerHTML = esc(iniciales(nombreChat(c), c.telefono)) + `<span class="punto ${puntoEstado(c)}"></span>`;
     $("charla-nombre").textContent = nombreChat(c) + (d.empresa ? " · " + d.empresa : "");
     let estado;
-    if (c.estado === "bot") estado = "La está atendiendo el bot";
+    if (c.estado === "bot") estado = P.sinRespuesta(c, Date.now()) ? "No le contesta al bot hace " + P.hace(c.ultimo_en, Date.now()) : "La está atendiendo el bot";
     else if (c.estado === "cerrado") estado = "Cerrada";
     else if (!c.asignado_a) estado = "Esperando a una persona hace " + P.hace(c.derivado_en, Date.now());
     else estado = c.asignado_a === S.yo.id ? "La tenés vos" : "La tiene " + (c.asignado_nombre || "otra persona");
@@ -207,9 +225,11 @@
     // Acciones
     const mia = c.asignado_a === S.yo.id;
     let h = "";
-    if (c.estado === "humano" && !c.asignado_a) h += `<button type="button" class="btn-sec primario" data-accion="tomar">${I("tomar")}Tomar</button>`;
+    if (P.sePuedeTomar(c)) h += `<button type="button" class="btn-sec primario" data-accion="tomar" title="${c.estado === "bot" ? "El bot deja de contestar hasta que la sueltes" : "La atendés vos"}">${I("tomar")}Tomar</button>`;
+    if (P.sinRespuesta(c, Date.now())) h += `<button type="button" class="btn-sec" data-accion="dejar" title="Que siga el bot; el aviso vuelve si hay mensajes nuevos">${I("soltar")}Dejar con el bot</button>`;
     if (c.estado === "humano" && c.asignado_a && (mia || sup())) {
-      h += `<button type="button" class="btn-sec" data-accion="soltar" title="Vuelve a la cola de espera">${I("soltar")}Soltar</button>`;
+      if (P.vuelveAlBot(c)) h += `<button type="button" class="btn-sec" data-accion="devolver" title="Vuelve al bot, que sigue el guion donde quedó">${I("soltar")}Soltar</button>`;
+      else h += `<button type="button" class="btn-sec" data-accion="soltar" title="Vuelve a la cola de espera">${I("soltar")}Soltar</button>`;
       h += `<button type="button" class="btn-sec" data-accion="cerrar" title="Termina la atención; si vuelve a escribir lo atiende el bot">${I("cerrar")}Cerrar</button>`;
     }
     h += `<button type="button" class="btn-icono plano" data-accion="ficha" title="Mostrar u ocultar la ficha" aria-label="Ficha">${I("ficha")}</button>`;
@@ -228,13 +248,13 @@
     pintarBotonEnviar();
     const b = $("bloqueo");
     let motivo = "";
-    if (c.estado === "bot") motivo = "La está atendiendo el bot. Si pide una persona o termina el guion, pasa a la cola.";
+    if (c.estado === "bot") motivo = "La está atendiendo el bot. Si querés responder vos, tomala: el bot deja de contestar hasta que la sueltes.";
     else if (c.estado === "cerrado") motivo = "Esta charla está cerrada. Si el cliente vuelve a escribir, lo atiende el bot.";
     else if (!c.asignado_a) motivo = "Tomala para poder responder.";
     else if (!puede) motivo = "La está atendiendo " + (c.asignado_nombre || "otra persona") + ".";
     else if (!abierta) motivo = P.textoVentana(c, ahora);
     b.hidden = !motivo;
-    b.innerHTML = esc(motivo) + (c.estado === "humano" && !c.asignado_a ? ` <button type="button" class="btn-sec primario" data-accion="tomar">${I("tomar")}Tomar</button>` : "");
+    b.innerHTML = esc(motivo) + (P.sePuedeTomar(c) ? ` <button type="button" class="btn-sec primario" data-accion="tomar">${I("tomar")}Tomar</button>` : "");
     const nota = $("nota-ventana");
     nota.textContent = puede && abierta ? P.textoVentana(c, ahora) : "";
     nota.classList.toggle("urgente", abierta && v < 240);
@@ -279,7 +299,7 @@
     } else if (!deCliente && m.tipo === "document") {
       cuerpo = `<span class="archivo">${I("archivo")}<span>${esc(String(m.texto || "").replace(/^\[documento\]\s*/, ""))}</span></span>`;
     } else cuerpo = esc(m.texto || (m.tipo === "audio" ? "Audio" : "[" + m.tipo + "]"));
-    return `<div class="burbuja ${clase}${seguida ? " seguida" : ""}${m._enviando ? " enviando" : ""}">${autor}${cuerpo}<span class="meta">${esc(hora(m.enviado_en))}${deCliente ? "" : tildeHtml(m)}</span></div>`;
+    return `<div class="burbuja ${clase}${seguida ? " seguida" : ""}${m._enviando ? " enviando" : ""}" data-k="m-${esc(m.wamid)}">${autor}${cuerpo}<span class="meta">${esc(hora(m.enviado_en))}${deCliente ? "" : tildeHtml(m)}</span></div>`;
   }
 
   // Fotos, audios, videos y documentos dentro de la charla
@@ -348,25 +368,23 @@
     const ms = S.mensajes.get(S.sel) || [];
     const c = S.chats.get(S.sel);
     const cerca = cont.scrollHeight - cont.scrollTop - cont.clientHeight < 120;
+    const altoAntes = cont.scrollHeight;
     let h = "", ultDia = "", prev = null, avisoDerivado = false;
     for (const m of ms) {
       const d = dia(m.enviado_en);
-      if (d !== ultDia) { h += `<div class="dia">${esc(d)}</div>`; ultDia = d; prev = null; }
+      if (d !== ultDia) { h += `<div class="dia" data-k="d-${esc(d)}">${esc(d)}</div>`; ultDia = d; prev = null; }
       if (!avisoDerivado && c && c.derivado_en && new Date(m.enviado_en) > new Date(c.derivado_en)) {
-        h += `<div class="aviso-sistema">El bot derivó la charla · ${esc(hora(c.derivado_en))}</div>`; avisoDerivado = true; prev = null;
+        h += `<div class="aviso-sistema" data-k="aviso">El bot derivó la charla · ${esc(hora(c.derivado_en))}</div>`; avisoDerivado = true; prev = null;
       }
       h += burbujaHtml(m, prev); prev = m;
     }
     if (!ms.length) h = '<div class="vacio">Sin mensajes.</div>';
     const cambio = ponerHtml(cont, h);
-    if (alFinal || (cambio && cerca)) cont.scrollTop = cont.scrollHeight;
+    if (alFinal || (cambio && cerca && cont.scrollHeight > altoAntes)) cont.scrollTop = cont.scrollHeight;
     cargarMedios();
   }
-  // Si una foto termina de cargar y se estaba viendo el final, se sigue viendo el final
-  let pegadoAbajo = true;
-  $("mensajes").addEventListener("scroll", () => { const c = $("mensajes"); pegadoAbajo = c.scrollHeight - c.scrollTop - c.clientHeight < 120; }, { passive: true });
-  $("mensajes").addEventListener("load", (e) => { if (e.target.tagName === "IMG" && pegadoAbajo) { const c = $("mensajes"); c.scrollTop = c.scrollHeight; } }, true);
-  $("mensajes").addEventListener("loadedmetadata", () => { if (pegadoAbajo) { const c = $("mensajes"); c.scrollTop = c.scrollHeight; } }, true);
+  // Las fotos y los videos tienen el lugar reservado desde antes de cargar (ver app.css): al terminar de cargar
+  // no cambia el alto de la charla, así que no hay saltos mientras se scrollea.
   // Un solo audio o video a la vez, como en WhatsApp
   $("mensajes").addEventListener("play", (e) => { document.querySelectorAll("#mensajes audio, #mensajes video").forEach((x) => { if (x !== e.target) x.pause(); }); }, true);
   $("mensajes").addEventListener("click", async (e) => {
@@ -438,6 +456,8 @@
     try {
       if (a === "tomar") { await API.tomar(tel); toast("La charla es tuya. Ya podés responder."); }
       if (a === "soltar") { await API.soltar(tel); toast("Volvió a la cola de espera."); }
+      if (a === "devolver") { await API.devolverBot(tel); toast("La soltaste: el bot sigue el guion donde quedó."); }
+      if (a === "dejar") { await API.dejarConBot(tel); toast("Sigue con el bot. Si vuelve a quedar sin respuesta, avisa de nuevo."); }
       if (a === "cerrar") { await API.cerrar(tel); toast("Charla cerrada."); }
       await refrescarChat(tel);
       if (a === "tomar") $("texto").focus();
@@ -750,14 +770,33 @@
   // Guarda la fila de una charla y, si recién entró a la cola, avisa con sonido
   function aplicarChat(tel, fila) {
     S.chats.set(tel, fila);
-    const entra = P.enCola(fila) && !S.enCola.has(tel);
-    if (P.enCola(fila)) S.enCola.add(tel); else S.enCola.delete(tel);
-    if (entra && S.cargado) {
-      S.nuevas.add(tel);
-      const urgente = P.nivel(fila, Date.now()) === "rojo" || fila.motivo === "parcial";
-      Alertas.sonar(urgente);
-      Alertas.notificar("Nueva charla en espera", nombreChat(fila) + ((fila.datos || {}).empresa ? " · " + fila.datos.empresa : ""));
+    const ahora = Date.now();
+    const entra = P.enCola(fila, ahora) && !S.enCola.has(tel);
+    if (P.enCola(fila, ahora)) S.enCola.add(tel); else S.enCola.delete(tel);
+    if (entra && S.cargado) avisarEntrada(tel, fila);
+  }
+  function avisarEntrada(tel, fila) {
+    S.nuevas.add(tel);
+    const emp = (fila.datos || {}).empresa ? " · " + fila.datos.empresa : "";
+    if (P.sinRespuesta(fila, Date.now())) {
+      Alertas.sonar(false);
+      Alertas.notificar("Cliente sin responder", nombreChat(fila) + emp + ": no le contesta al bot hace " + P.SIN_RESPUESTA + " min. ¿La tomás o la dejás con el bot?");
+      return;
     }
+    Alertas.sonar(P.nivel(fila, Date.now()) === "rojo" || fila.motivo === "parcial");
+    Alertas.notificar("Nueva charla en espera", nombreChat(fila) + emp);
+  }
+  // Las charlas con el bot entran a la cola por tiempo (5 min sin contestar), sin que cambie nada en la base
+  function revisarSinRespuesta() {
+    if (!S.cargado) return;
+    const ahora = Date.now();
+    let cambio = false;
+    for (const [tel, c] of S.chats) {
+      const esta = P.enCola(c, ahora);
+      if (esta && !S.enCola.has(tel)) { S.enCola.add(tel); avisarEntrada(tel, c); cambio = true; }
+      else if (!esta && S.enCola.has(tel)) { S.enCola.delete(tel); cambio = true; }
+    }
+    if (cambio) { pintarLista(); if (S.sel) pintarCabecera(); }
   }
   async function refrescarChat(tel) {
     let fila = null;
@@ -1009,7 +1048,7 @@
       API.nubeActiva().then((v) => { S.nube = !!v; });
       (await API.vendedores()).forEach((v) => S.vendedores.set(v.id, v));
       pintarInsignia();
-      for (const c of await API.chats()) { S.chats.set(c.telefono, c); if (P.enCola(c)) S.enCola.add(c.telefono); }
+      for (const c of await API.chats()) { S.chats.set(c.telefono, c); if (P.enCola(c, Date.now())) S.enCola.add(c.telefono); }
       S.cargado = true;
       pintarLista();
     } catch (e) { toast(e.message, true); }
@@ -1018,8 +1057,10 @@
     if (!API.demo) setInterval(() => { latidos++; if (!enVivo || latidos % 4 === 0) resincronizar(); }, 15000);
     // Contadores de espera y alerta repetida mientras haya charlas sin tomar
     setInterval(() => { pintarLista(); if (S.sel) { pintarCabecera(); } }, 30000);
+    setInterval(revisarSinRespuesta, 10000);
     setInterval(() => {
-      const cola = P.ordenarCola([...S.chats.values()], Date.now());
+      // La alerta repetida es solo para las que esperan a una persona; "sin respuesta" avisa una vez
+      const cola = P.ordenarCola([...S.chats.values()], Date.now()).filter((c) => c.estado === "humano");
       if (cola.length) Alertas.sonar(cola.some((c) => P.nivel(c, Date.now()) === "rojo"));
     }, ((window.BW_CONFIG || {}).repetirAlertaSeg || 45) * 1000);
   }

@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { avanzar, enHorario, armarFicha, armarMensaje, leerGuion, linkCatalogo, guionActual, olvidarGuion, manejar, leerCantidad, rangoCantidad } from '../supabase/functions/whatsapp-webhook/index.ts';
+import { avanzar, enHorario, armarFicha, armarMensaje, leerGuion, linkCatalogo, guionActual, olvidarGuion, manejar, leerCantidad, rangoCantidad, nombreEmpresa, pidePersonaEn } from '../supabase/functions/whatsapp-webhook/index.ts';
 const MD = fs.readFileSync(new URL('../GUION.md', import.meta.url), 'utf8');
 const G = leerGuion(MD).guion;
 const OPC = { para_quien: G.opciones['para quien'], productos: G.opciones.productos, sumar: G.opciones['productos: sumar otro'], logo: G.opciones.logo };
@@ -310,4 +310,106 @@ test('guion en uso: el publicado si está bien; la copia interna si falta o tien
   g = await guionActual(async () => { throw new Error('sin red'); }, (...a) => logs.push(a.join(' ')), 3);
   assert.equal(g.textos.ciudad, '¿De qué ciudad nos escribís?');
   olvidarGuion();
+});
+
+test('cliente que vuelve: lo saluda por el nombre y pregunta si es para la misma empresa', () => {
+  const { chat: fin } = recorrer(CAMINO);
+  const cerrado = { ...fin, estado: 'cerrado' };
+  let r = avanzar(cerrado, txt('hola'), EN_HORARIO, G);
+  assert.equal(r.paso, 'vuelve');
+  assert.equal(r.salidas.length, 1);
+  assert.equal(r.salidas[0].tipo, 'botones');
+  assert.equal(r.salidas[0].cuerpo, '¡Hola, Martina de Rosario! 👋 ¿Vas a hacer un pedido para Distribuidora Andina?\n\nSi en algún momento querés hablar con un vendedor, escribí *vendedor*.');
+  assert.deepEqual(r.salidas[0].opciones.map((o) => o.id), ['vu_si', 'vu_no', 'vu_vendedor']);
+  assert.equal(r.datos.productos, undefined); // lo del pedido anterior se borra
+  // Sí: directo al catálogo, con los datos de antes
+  const vuelve = { paso: r.paso, datos: r.datos, estado: r.estado };
+  let s = avanzar(vuelve, opc('vu_si'), EN_HORARIO, G);
+  assert.equal(s.paso, 'productos');
+  assert.deepEqual([s.datos.nombre, s.datos.empresa, s.datos.ciudad, s.datos.para], ['Martina', 'Distribuidora Andina, bebidas', 'Rosario', 'Para mi empresa']);
+  // Escrito a mano también sirve
+  assert.equal(avanzar(vuelve, txt('Si, dale'), EN_HORARIO, G).paso, 'productos');
+  // No: pregunta para quién y vuelve a pedir empresa y ciudad, sin perder el nombre
+  s = avanzar(vuelve, opc('vu_no'), EN_HORARIO, G);
+  assert.equal(s.paso, 'para_quien');
+  assert.deepEqual([s.datos.nombre, s.datos.empresa, s.datos.ciudad], ['Martina', undefined, undefined]);
+  assert.equal(avanzar(vuelve, txt('no, otra'), EN_HORARIO, G).paso, 'para_quien');
+  // Cualquier otra cosa: repregunta
+  assert.equal(avanzar(vuelve, txt('mmm'), EN_HORARIO, G).paso, 'vuelve');
+});
+
+test('cliente que vuelve sin ciudad o sin empresa', () => {
+  let r = avanzar({ paso: 'derivado', datos: { nombre: 'Ana', empresa: 'ACME' }, estado: 'cerrado' }, txt('hola'), EN_HORARIO, G);
+  assert.equal(r.salidas[0].cuerpo, '¡Hola, Ana! 👋 ¿Vas a hacer un pedido para ACME?\n\nSi en algún momento querés hablar con un vendedor, escribí *vendedor*.');
+  // Sin empresa (por ejemplo, era particular o revendedor): saludo de siempre
+  r = avanzar({ paso: 'derivado', datos: { nombre: 'Ana', para: 'Para revender' }, estado: 'cerrado' }, txt('hola'), EN_HORARIO, G);
+  assert.deepEqual([r.paso, r.datos.nombre], ['nombre', undefined]);
+});
+
+test('nombre corto de la empresa', () => {
+  assert.equal(nombreEmpresa('Cindy, se dedica a la reventa'), 'Cindy');
+  assert.equal(nombreEmpresa('Distribuidora Andina, bebidas'), 'Distribuidora Andina');
+  assert.equal(nombreEmpresa('Agro Sur que se dedica al campo'), 'Agro Sur');
+  assert.equal(nombreEmpresa('Ferretería López - materiales'), 'Ferretería López');
+  assert.equal(nombreEmpresa('Clínica Norte (salud)'), 'Clínica Norte');
+  assert.equal(nombreEmpresa('ACME'), 'ACME');
+  assert.equal(nombreEmpresa(''), '');
+});
+
+test('al principio se puede pedir un vendedor con el botón del saludo', () => {
+  let r = avanzar(nuevo(), txt('hola'), EN_HORARIO, G);
+  assert.equal(r.salidas[0].tipo, 'botones');
+  assert.deepEqual(r.salidas[0].opciones.map((o) => [o.id, o.titulo]), [['sa_vendedor', 'Hablar con vendedor']]);
+  const saludo = { paso: r.paso, datos: r.datos, estado: r.estado };
+  r = avanzar(saludo, opc('sa_vendedor'), EN_HORARIO, G);
+  assert.deepEqual([r.paso, r.estado, r.evento], ['derivado', 'humano', 'parcial']);
+  assert.equal(r.salidas[0].cuerpo, '¡Dale! Te paso con una persona del equipo de ventas. En breve te escribe.');
+  // Fuera de horario avisa cuándo le escriben
+  r = avanzar(saludo, opc('sa_vendedor'), NOCHE, G);
+  assert.match(r.salidas[0].cuerpo, /fuera de horario/);
+  // Escribirlo también sirve; un nombre común sigue el guion
+  assert.equal(avanzar(saludo, txt('Hablar con vendedor'), EN_HORARIO, G).paso, 'derivado');
+  assert.equal(avanzar(saludo, txt('Ana'), EN_HORARIO, G).paso, 'para_quien');
+});
+
+test('cliente que vuelve también puede pedir un vendedor', () => {
+  let r = avanzar({ paso: 'derivado', datos: { nombre: 'Ana', empresa: 'ACME', ciudad: 'Córdoba' }, estado: 'cerrado' }, txt('hola'), EN_HORARIO, G);
+  r = avanzar({ paso: r.paso, datos: r.datos, estado: r.estado }, opc('vu_vendedor'), EN_HORARIO, G);
+  assert.deepEqual([r.paso, r.estado, r.evento], ['derivado', 'humano', 'parcial']);
+  assert.equal(r.salidas[0].cuerpo, '¡Dale, Ana! Te paso con una persona del equipo de ventas. En breve te escribe.');
+  assert.equal(r.datos.empresa, 'ACME');
+});
+
+test('"vendedor" en cualquiera de sus formas y en cualquier paso pasa con el equipo', () => {
+  for (const t of ['Vendedores', 'VENDEDOR', 'quiero una vendedora', 'bendedor', 'vendedr porfa', 'vendendor']) assert.ok(pidePersonaEn(t, G.palabrasAsesor), t);
+  for (const t of ['quiero vender', 'vendemos mochilas', 'Martina', 'revendedor no']) {
+    // "revendedor" no cuenta como pedir un vendedor
+    if (t === 'revendedor no') { assert.equal(pidePersonaEn(t, []), false); continue; }
+    assert.equal(pidePersonaEn(t, G.palabrasAsesor), false, t);
+  }
+  // A mitad del guion
+  let { chat } = recorrer([txt('hola'), txt('Martina'), opc('pq_empresa')]);
+  let r = avanzar(chat, txt('Vendedores!!'), EN_HORARIO, G);
+  assert.deepEqual([r.paso, r.estado, r.evento], ['derivado', 'humano', 'parcial']);
+  // En el primer mensaje: no manda el saludo, pasa directo
+  r = avanzar(nuevo(), txt('hola, me pasás con un vendedor?'), EN_HORARIO, G);
+  assert.deepEqual([r.paso, r.estado, r.evento], ['derivado', 'humano', 'parcial']);
+  assert.equal(r.salidas.length, 1);
+  assert.match(r.salidas[0].cuerpo, /Te paso con una persona/);
+  // El saludo lo avisa
+  r = avanzar(nuevo(), txt('hola'), EN_HORARIO, G);
+  assert.match(r.salidas[0].cuerpo, /escribí \*vendedor\*/);
+});
+
+test('si un vendedor toma la charla mientras el bot contesta, el bot no manda nada', async () => {
+  const enviados = []; const vistos = new Set();
+  const deps = {
+    guardar: async (ms) => ms.filter((m) => !vistos.has(m.wamid) && vistos.add(m.wamid)).map((m) => m.wamid),
+    leerChat: async () => ({ paso: null, datos: {}, estado: 'bot' }),
+    guardarChat: async () => false,
+    pedir: async (url, init) => { enviados.push(JSON.parse(init.body)); return new Response(JSON.stringify({ messages: [{ id: 'wamid.o' }] })); },
+  };
+  const c = { verifyToken: 't', appSecret: SECRETO, token: 'TK', version: 'v99.0', phoneNumberId: '', eco: false, catalogoUrl: '', supabaseUrl: '' };
+  await manejar(post(E.texto('wamid.T1', 'hola')), c, deps);
+  assert.equal(enviados.length, 0);
 });
