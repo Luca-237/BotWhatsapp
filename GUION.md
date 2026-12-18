@@ -26,18 +26,16 @@
 ## Saludo
 ¡Hola! 👋 Soy el asistente de Cindy Mayorista. Te ayudo con los productos personalizados con el logo de tu empresa. ¿Cómo te llamás?
 
-Si preferís hablar directamente con un vendedor, tocá el botón 👇 o escribí *vendedor* en cualquier momento de la charla.
-- Hablar con vendedor
+Si preferís hablar directamente con una persona del equipo, escribí *asesor* en cualquier momento de la charla.
 
-> El cliente puede escribir su nombre o tocar el botón para pasar directo con una persona del equipo. Si en cualquier paso escribe "vendedor" (o vendedora, vendedores, con errores de tipeo como "bendedor") o alguna de las palabras de la configuración, el bot lo pasa con el equipo.
+> Sin botones: el cliente escribe su nombre. Si en cualquier paso escribe "asesor" (o asesora, asesores, con errores de tipeo como "acesor" o "asezor") o alguna de las palabras de la configuración, el bot lo pasa con el equipo. Los asteriscos de *asesor* hacen que WhatsApp lo muestre en negrita.
 
 ## Cliente que vuelve
 ¡Hola, {nombre} de {ciudad}! 👋 ¿Vas a hacer un pedido para {empresa}?
 
-Si en algún momento querés hablar con un vendedor, escribí *vendedor*.
+Si en algún momento querés hablar con una persona del equipo, escribí *asesor*.
 - Sí
 - No, es otra empresa
-- Hablar con vendedor
 
 > Se usa cuando escribe alguien que en una charla anterior ya dio su nombre y su empresa (se reconoce por el número). Con "Sí" pasa directo al catálogo; con "No" pregunta para quién son los productos y vuelve a pedir empresa y ciudad.
 
@@ -125,7 +123,7 @@ Los precios son + IVA y te armamos una propuesta a medida según productos y can
 ## Pase a un vendedor al inicio
 ¡Dale, {nombre}! Te paso con una persona del equipo de ventas. {espera}
 
-> Se usa cuando el cliente toca "Hablar con vendedor" en el saludo (o en "Cliente que vuelve"), o escribe que quiere hablar con alguien antes de empezar.
+> Se usa cuando el cliente escribe "asesor" (o que quiere hablar con alguien) en el saludo o en "Cliente que vuelve", antes de empezar.
 
 ## Pase porque no entiende
 Disculpá, {nombre}, te paso con una persona del equipo para seguir. {espera}

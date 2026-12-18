@@ -319,8 +319,8 @@ test('cliente que vuelve: lo saluda por el nombre y pregunta si es para la misma
   assert.equal(r.paso, 'vuelve');
   assert.equal(r.salidas.length, 1);
   assert.equal(r.salidas[0].tipo, 'botones');
-  assert.equal(r.salidas[0].cuerpo, '¡Hola, Martina de Rosario! 👋 ¿Vas a hacer un pedido para Distribuidora Andina?\n\nSi en algún momento querés hablar con un vendedor, escribí *vendedor*.');
-  assert.deepEqual(r.salidas[0].opciones.map((o) => o.id), ['vu_si', 'vu_no', 'vu_vendedor']);
+  assert.equal(r.salidas[0].cuerpo, '¡Hola, Martina de Rosario! 👋 ¿Vas a hacer un pedido para Distribuidora Andina?\n\nSi en algún momento querés hablar con una persona del equipo, escribí *asesor*.');
+  assert.deepEqual(r.salidas[0].opciones.map((o) => o.id), ['vu_si', 'vu_no']);
   assert.equal(r.datos.productos, undefined); // lo del pedido anterior se borra
   // Sí: directo al catálogo, con los datos de antes
   const vuelve = { paso: r.paso, datos: r.datos, estado: r.estado };
@@ -340,7 +340,7 @@ test('cliente que vuelve: lo saluda por el nombre y pregunta si es para la misma
 
 test('cliente que vuelve sin ciudad o sin empresa', () => {
   let r = avanzar({ paso: 'derivado', datos: { nombre: 'Ana', empresa: 'ACME' }, estado: 'cerrado' }, txt('hola'), EN_HORARIO, G);
-  assert.equal(r.salidas[0].cuerpo, '¡Hola, Ana! 👋 ¿Vas a hacer un pedido para ACME?\n\nSi en algún momento querés hablar con un vendedor, escribí *vendedor*.');
+  assert.equal(r.salidas[0].cuerpo, '¡Hola, Ana! 👋 ¿Vas a hacer un pedido para ACME?\n\nSi en algún momento querés hablar con una persona del equipo, escribí *asesor*.');
   // Sin empresa (por ejemplo, era particular o revendedor): saludo de siempre
   r = avanzar({ paso: 'derivado', datos: { nombre: 'Ana', para: 'Para revender' }, estado: 'cerrado' }, txt('hola'), EN_HORARIO, G);
   assert.deepEqual([r.paso, r.datos.nombre], ['nombre', undefined]);
@@ -356,10 +356,11 @@ test('nombre corto de la empresa', () => {
   assert.equal(nombreEmpresa(''), '');
 });
 
-test('al principio se puede pedir un vendedor con el botón del saludo', () => {
+test('al principio se puede pedir un asesor escribiéndolo (sin botón); los botones viejos siguen andando', () => {
   let r = avanzar(nuevo(), txt('hola'), EN_HORARIO, G);
-  assert.equal(r.salidas[0].tipo, 'botones');
-  assert.deepEqual(r.salidas[0].opciones.map((o) => [o.id, o.titulo]), [['sa_vendedor', 'Hablar con vendedor']]);
+  assert.equal(r.salidas[0].tipo, 'texto');
+  assert.match(r.salidas[0].cuerpo, /escribí \*asesor\* en cualquier momento/);
+  assert.doesNotMatch(r.salidas[0].cuerpo, /vendedor/);
   const saludo = { paso: r.paso, datos: r.datos, estado: r.estado };
   r = avanzar(saludo, opc('sa_vendedor'), EN_HORARIO, G);
   assert.deepEqual([r.paso, r.estado, r.evento], ['derivado', 'humano', 'parcial']);
@@ -380,7 +381,9 @@ test('cliente que vuelve también puede pedir un vendedor', () => {
   assert.equal(r.datos.empresa, 'ACME');
 });
 
-test('"vendedor" en cualquiera de sus formas y en cualquier paso pasa con el equipo', () => {
+test('"asesor" (y "vendedor") en cualquiera de sus formas y en cualquier paso pasa con el equipo', () => {
+  for (const t of ['asesor', 'ASESORA', 'Asesores!', 'quiero un acesor', 'asezor', 'asesr', 'assesor', 'quiero asesoramiento']) assert.ok(pidePersonaEn(t, []), t);
+  for (const t of ['Accesorios de viaje', 'accesorio', 'acesorios', 'ascensor', 'asesino', 'acceso']) assert.equal(pidePersonaEn(t, []), false, t);
   for (const t of ['Vendedores', 'VENDEDOR', 'quiero una vendedora', 'bendedor', 'vendedr porfa', 'vendendor']) assert.ok(pidePersonaEn(t, G.palabrasAsesor), t);
   for (const t of ['quiero vender', 'vendemos mochilas', 'Martina', 'revendedor no']) {
     // "revendedor" no cuenta como pedir un vendedor
@@ -392,13 +395,13 @@ test('"vendedor" en cualquiera de sus formas y en cualquier paso pasa con el equ
   let r = avanzar(chat, txt('Vendedores!!'), EN_HORARIO, G);
   assert.deepEqual([r.paso, r.estado, r.evento], ['derivado', 'humano', 'parcial']);
   // En el primer mensaje: no manda el saludo, pasa directo
-  r = avanzar(nuevo(), txt('hola, me pasás con un vendedor?'), EN_HORARIO, G);
+  r = avanzar(nuevo(), txt('hola, me pasás con un asesor?'), EN_HORARIO, G);
   assert.deepEqual([r.paso, r.estado, r.evento], ['derivado', 'humano', 'parcial']);
   assert.equal(r.salidas.length, 1);
   assert.match(r.salidas[0].cuerpo, /Te paso con una persona/);
   // El saludo lo avisa
   r = avanzar(nuevo(), txt('hola'), EN_HORARIO, G);
-  assert.match(r.salidas[0].cuerpo, /escribí \*vendedor\*/);
+  assert.match(r.salidas[0].cuerpo, /escribí \*asesor\*/);
 });
 
 test('si un vendedor toma la charla mientras el bot contesta, el bot no manda nada', async () => {
